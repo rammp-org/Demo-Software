@@ -8,8 +8,11 @@ All sequence slots use position interpolation during AUTO_CURB_CLIMBING.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import sys
+from pathlib import Path
 from typing import List, Optional
 
 from PyQt6.QtWidgets import (
@@ -20,6 +23,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem,
     QPushButton,
     QLabel,
+    QLineEdit,
     QFileDialog,
     QMessageBox,
     QHeaderView,
@@ -29,7 +33,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QTimer
-from PyQt6.QtGui import QColor, QFont, QBrush
+from PyQt6.QtGui import QColor, QFont, QBrush, QDoubleValidator
 
 from ..data.data_store import DataStore
 from ..data.joint_config import get_fc_motor_sequence_names
@@ -77,6 +81,47 @@ CARRIAGE_RETURN_TOOLTIP = (
     "0 = inactive (no LUCI drive). Any non-zero value is sent to the wheelchair."
 )
 
+# Curb-height pose: wheel_ticks_for_curb() from the ROS driver's
+# curb_height_model.py, with the base level and FC held where it is.
+CURB_HEIGHT_MODEL_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "rammp_prototype_driver"
+    / "rammp_prototype_driver"
+    / "curb_height_model.py"
+)
+CURB_HEIGHT_BODY_ANGLE_DEG = 0.0
+CURB_HEIGHT_MOVE_DURATION_MS = 2000
+CURB_HEIGHT_LABEL_PREFIX = "Curb height"
+FC_JOINT_ID = 2  # DataStore joints are 1-indexed: keyframe index 1 (FC) + 1
+
+_curb_height_model = None
+
+
+def _load_curb_height_model():
+    """Import curb_height_model.py from the ROS driver package.
+
+    Loaded by file path so the GUI uses the source-tree copy without the ROS
+    workspace sourced; falls back to the installed package otherwise.
+    """
+    global _curb_height_model
+    if _curb_height_model is None:
+        if CURB_HEIGHT_MODEL_PATH.is_file():
+            spec = importlib.util.spec_from_file_location(
+                "curb_height_model", CURB_HEIGHT_MODEL_PATH
+            )
+            module = importlib.util.module_from_spec(spec)
+            # dataclasses look the defining module up in sys.modules
+            sys.modules[spec.name] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                sys.modules.pop(spec.name, None)
+                raise
+        else:
+            from rammp_prototype_driver import curb_height_model as module
+        _curb_height_model = module
+    return _curb_height_model
+
 
 class SequenceEditor(QWidget):
     """
@@ -113,6 +158,8 @@ class SequenceEditor(QWidget):
         self._upload_timer = QTimer(self)
         self._upload_timer.setSingleShot(True)
         self._upload_timer.timeout.connect(self._on_upload_timeout)
+        # Step into keyframe 0 once the upload is ACKed (curb-height pose)
+        self._start_after_upload: bool = False
 
         self._setup_ui()
         self._wire_signals()
@@ -136,6 +183,7 @@ class SequenceEditor(QWidget):
         root.addWidget(self._build_table(), stretch=1)
         root.addWidget(self._build_row_buttons())
         root.addWidget(self._build_step_bar())
+        root.addWidget(self._build_curb_height_bar())
         root.addWidget(self._build_status_bar())
 
     def _build_toolbar(self) -> QFrame:
@@ -443,6 +491,56 @@ class SequenceEditor(QWidget):
         self._chk_auto_run.setToolTip("Automatically advance through sequence")
         self._chk_auto_run.toggled.connect(self._serial_handler.seq_auto_run)
         layout.addWidget(self._chk_auto_run)
+
+        layout.addStretch()
+        return bar
+
+    def _build_curb_height_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setStyleSheet(f"background-color: {THEME.surface0}; border-radius: 4px;")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(
+            SIZES["margin_small"],
+            SIZES["margin_small"],
+            SIZES["margin_small"],
+            SIZES["margin_small"],
+        )
+        layout.setSpacing(SIZES["spacing_medium"])
+
+        layout.addWidget(QLabel("Curb Height:"))
+
+        self._edit_curb_height = QLineEdit()
+        self._edit_curb_height.setValidator(QDoubleValidator(-12.0, 12.0, 2))
+        self._edit_curb_height.setPlaceholderText("inches")
+        self._edit_curb_height.setFixedWidth(scaled(80))
+        self._edit_curb_height.setToolTip(
+            "Front-caster height above the road [inch]. Press Enter to move."
+        )
+        self._edit_curb_height.returnPressed.connect(self._on_go_to_curb_height)
+        layout.addWidget(self._edit_curb_height)
+
+        layout.addWidget(QLabel("in"))
+
+        self._btn_curb_height = QPushButton("Go to Curb Height")
+        self._btn_curb_height.setToolTip(
+            "Run wheel_ticks_for_curb() with the base level and FC held at its "
+            "current position, then move RC, ML and MR to the result"
+        )
+        self._btn_curb_height.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {THEME.mauve};
+                color: {THEME.crust};
+                border-radius: 4px;
+                padding: 5px 12px;
+                font-weight: bold;
+                font-size: {SIZES["font_normal"]}pt;
+            }}
+            QPushButton:hover {{ background-color: {THEME.lavender}; }}
+            QPushButton:pressed {{ background-color: {THEME.mauve}; }}
+            QPushButton:disabled {{ background-color: {THEME.surface1}; color: {THEME.overlay0}; }}
+        """)
+        self._btn_curb_height.clicked.connect(self._on_go_to_curb_height)
+        layout.addWidget(self._btn_curb_height)
 
         layout.addStretch()
         return bar
@@ -869,6 +967,7 @@ class SequenceEditor(QWidget):
         # Enter sequence mode on the robot
         self._serial_handler.enter_sequence_mode(True)
         self._uploaded = False
+        self._start_after_upload = False
 
         # Build the upload queue and send all keyframes
         self._upload_pending = list(range(len(self._keyframes)))
@@ -898,9 +997,105 @@ class SequenceEditor(QWidget):
         self._upload_timer.start(3000)
         self._update_button_states()
 
+    def _on_go_to_curb_height(self):
+        """Upload and run one keyframe from wheel_ticks_for_curb()."""
+        title = "Curb Height"
+        if self._upload_pending or self._robot_state != 0:
+            QMessageBox.information(
+                self, title, "Wait for the current upload or step to finish."
+            )
+            return
+        try:
+            height_in = float(self._edit_curb_height.text().strip())
+        except ValueError:
+            QMessageBox.warning(self, title, "Enter a curb height in inches.")
+            return
+        if not self._serial_handler.is_connected:
+            QMessageBox.warning(self, title, "Connect to the robot first.")
+            return
+
+        fc_joint = self._data_store.get_joint(FC_JOINT_ID)
+        if fc_joint is None or not fc_joint.positions:
+            # Without telemetry FC would read 0 and be commanded to the top
+            QMessageBox.warning(
+                self, title, "No FC position from telemetry yet; not sent."
+            )
+            return
+        fc_tick = fc_joint.current_position
+
+        try:
+            model = _load_curb_height_model()
+        except Exception as e:
+            QMessageBox.critical(
+                self,
+                title,
+                f"Could not load curb_height_model.py:\n{e}\n\n"
+                f"Expected at {CURB_HEIGHT_MODEL_PATH}",
+            )
+            return
+
+        try:
+            sol = model.wheel_ticks_for_curb(
+                height_in, CURB_HEIGHT_BODY_ANGLE_DEG, fc_tick=fc_tick
+            )
+        except ValueError as e:
+            QMessageBox.warning(self, title, f"Pose unreachable; not sent.\n\n{e}")
+            return
+        if not sol.within_limits:
+            QMessageBox.warning(
+                self,
+                title,
+                "Pose is outside the soft limits; not sent.\n\n"
+                + "\n".join(sol.warnings),
+            )
+            return
+        if sol.warnings:
+            reply = QMessageBox.question(
+                self,
+                title,
+                "\n".join(sol.warnings) + "\n\nSend anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        showing_curb_pose = len(self._keyframes) == 1 and self._keyframes[
+            0
+        ].label.startswith(CURB_HEIGHT_LABEL_PREFIX)
+        if self._keyframes and not showing_curb_pose:
+            reply = QMessageBox.question(
+                self,
+                title,
+                "Replace the current sequence with the curb-height pose?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        kf = Keyframe.from_dict(
+            {
+                "label": f"{CURB_HEIGHT_LABEL_PREFIX} {height_in:g} in",
+                "targets": sol.keyframe_targets(include_carriage=False),
+                "duration_ms": CURB_HEIGHT_MOVE_DURATION_MS,
+            }
+        )
+        self._keyframes = [kf]
+        self._current_file = None
+        self._file_label.setText(f"{kf.label} (unsaved)")
+        self._populate_table()
+
+        self._on_send_to_robot()
+        self._start_after_upload = True
+        rc, fc, ml, mr = kf.targets[:4]
+        self._set_status(
+            f"Uploading {kf.label}: RC {rc:.1f}, FC {fc:.1f}, "
+            f"ML {ml:.1f}, MR {mr:.1f}…"
+        )
+
     def _on_exit_sequence(self):
         self._serial_handler.enter_sequence_mode(False)
         self._uploaded = False
+        self._start_after_upload = False
         self._robot_step = -1
         self._prev_robot_step = -1
         self._robot_total = 0
@@ -1044,10 +1239,15 @@ class SequenceEditor(QWidget):
             self._prev_robot_step = -1
             self._robot_state = 0
             self._uploaded = True
-            self._set_status(
-                f"Upload complete — {len(self._keyframes)} keyframe(s) ready.  "
-                "Press Step Fwd to start."
-            )
+            if self._start_after_upload:
+                self._start_after_upload = False
+                self._serial_handler.seq_step_forward()
+                self._set_status(f"Moving to {self._keyframes[0].label} pose…")
+            else:
+                self._set_status(
+                    f"Upload complete — {len(self._keyframes)} keyframe(s) ready.  "
+                    "Press Step Fwd to start."
+                )
             self._update_button_states()
 
     @pyqtSlot(int, int, int)
@@ -1101,6 +1301,7 @@ class SequenceEditor(QWidget):
                 color=THEME.red,
             )
             self._upload_pending = []
+            self._start_after_upload = False
             self._update_button_states()
 
     # ------------------------------------------------------------------ #
@@ -1119,6 +1320,7 @@ class SequenceEditor(QWidget):
         self._btn_remove.setEnabled(has_kf)
         self._btn_insert.setEnabled(has_kf and self._table.currentRow() >= 0)
         self._btn_capture.setEnabled(has_kf)
+        self._btn_curb_height.setEnabled(not uploading and self._robot_state == 0)
 
         can_step = seq_active and self._robot_state == 0
         self._btn_step_fwd.setEnabled(

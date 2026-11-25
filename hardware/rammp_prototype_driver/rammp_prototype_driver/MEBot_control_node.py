@@ -22,6 +22,7 @@ from std_srvs.srv import Empty, SetBool
 from .joint_converter import BASE_JOINT_ORDER, JOINT_CONVERSIONS
 from .keyframe import NUM_MOTORS, Keyframe
 from .protocol import ProtocolEncoder, ProtocolParser, SeqGuardTrigData
+from .curb_height_model import wheel_ticks_for_curb
 
 # LUCI STUFF
 JS_FRONT = 0
@@ -819,8 +820,36 @@ class MEBotControlNode(Node):
             )
             keyframes = _load_keyframes_from_json(json_path)
             self.send_sequence(keyframes, auto_run=True)
+            time.sleep(3.0)  # wait for chair to get in position
 
-            time.sleep(0.5)  # wait for sequence to start
+            try:
+                sol = wheel_ticks_for_curb(6.0, 8.0, fc_tick=self.FC_pos)
+            except ValueError as err:
+                sol = None
+                self.get_logger().error(f"Curb pose unreachable: {err}")
+            if sol is None or not sol.within_limits:
+                if sol is not None:
+                    self.get_logger().error("; ".join(sol.warnings))
+                goal.abort()
+                result.success = False
+                self.user_control_enabled = True
+                self.cap_user_speed = False
+                self.write_serial_data(ProtocolEncoder.enter_sequence_mode(False))
+                self.write_serial_data("z\n")
+                self.write_serial_data("c\n")
+                self.disable_remote_input()
+                return result
+            # need to add check positions are within limits
+            kf = Keyframe.from_dict(
+                {
+                    "label": "6 in curb pose",
+                    "targets": sol.keyframe_targets(include_carriage=False),
+                    "duration_ms": 2000,
+                }
+            )
+            self.send_sequence([kf], auto_run=True)
+
+            time.sleep(3.0)  # wait for sequence to start
             while self.seq_mode != 0:  # while kf is running
                 time.sleep(0.01)
                 if goal.is_cancel_requested:

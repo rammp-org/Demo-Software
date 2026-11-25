@@ -34,6 +34,18 @@ mapping, the load-cell signals and the thresholds the curb sequences use.
 The drive-wheel arm and the carriage exist once per side, so the 2-D model
 is evaluated once per side (estimate_left_right).
 
+The inverse in section 7 goes the other way: wheel_ticks_for_curb() turns a
+curb height, a base tilt and the front-caster tick into the encoder ticks
+of every actuator, and inverse_kinematics() also holds the rear caster or
+the drive arm instead of the front caster.
+
+COMMAND LINE
+        python3 curb_height_model.py            self-test (six measured poses)
+        python3 curb_height_model.py fit        re-fit the calibration (scipy)
+        python3 curb_height_model.py ik HC AB   ticks for curb HC [in], tilt AB
+                                                [deg], FC held at 0; --help
+                                                for the other options
+
 --------------------------------------------------------------------------
 GEOMETRY AND SIGN CONVENTIONS
 --------------------------------------------------------------------------
@@ -122,7 +134,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace, asdict
 from enum import IntEnum
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 __all__ = [
     "Geometry",
@@ -168,6 +180,13 @@ __all__ = [
     "SideEstimates",
     "estimate_left_right",
     "estimate_from_telemetry",
+    # section 7: inverse kinematics
+    "TICK_LIMITS",
+    "CALIBRATED_TICK_RANGE",
+    "joints_to_ticks",
+    "InverseSolution",
+    "inverse_kinematics",
+    "wheel_ticks_for_curb",
 ]
 
 DEG = math.pi / 180.0
@@ -1189,18 +1208,19 @@ LOADCELL_READING_FALLS_WITH_LOAD = True
 PROBE_GUARD_CONDITION = GuardCondition.LESS_THAN
 PROBE_GUARD_THRESHOLD = 175.0  # middle of the 150-200 band; better: the
 # free-caster reading minus a margin
-#: Base level (+0.2 deg) with the front-caster bottom about 7.3 in up.
+#: Base level (+0.2 deg) with the front-caster bottom about 7.1 in up.
 #: Close to TEST_POSES[3] (measured 7.25 in), so it is a calibrated pose.
+#: FC sits at 20, the lowest target the firmware accepts after homing.
 PROBE_RAISED_POSE = {
     KeyframeIndex.RC: 865.0,
     KeyframeIndex.ML: 405.0,
     KeyframeIndex.MR: 405.0,
-    KeyframeIndex.FC: 0.0,
+    KeyframeIndex.FC: 20.0,
 }
 PROBE_FC_TARGET = 900.0  # ticks, the deepest FC target the keyframes
 # already use.  From PROBE_RAISED_POSE the
 # caster bottom only comes down to ~1.5 in,
-# so that pose probes curbs of ~1.5-7.3 in;
+# so that pose probes curbs of ~1.5-7.1 in;
 # from the ascend_approach pose it reaches
 # below the road.
 PROBE_FC_DURATION_MS = 3000  # slow, because guards are not checked
@@ -1326,10 +1346,536 @@ def estimate_from_telemetry(
     )
 
 
+# ===========================================================================
+# 7.  Inverse kinematics: target pose -> encoder ticks
+# ===========================================================================
+#
+# For one side, two equations tie six quantities together.  Heights are
+# measured above the surface the rear caster stands on:
+#
+#   front  curb_height(ab, af, ar)           = hc            front-caster bottom
+#   drive  closure_residual(ab, ar, ad, xd)  = drive_height  drive-wheel bottom
+#
+# So four of the six (hc, ab, atf, atd, atr, xtd) must be given.  A curb
+# height, a base tilt and the FC tick are three; the carriage is the natural
+# fourth, because it only sets the fore-aft position, and at ab = 0 it drops
+# out of both equations.  Input combinations for one side:
+#
+#   given              solved     how
+#   hc ab atf xtd      atr atd    front -> RC, then drive -> drive arm    [1]
+#   hc ab atr xtd      atf atd    drive -> drive arm, then front -> FC    [2]
+#   hc ab atd xtd      atf atr    drive -> RC, then front -> FC           [3]
+#   hc ab xtd          all arms   scan RC, keep the widest range margin   [4]
+#   atf atd atr xtd    ab hc      the forward model                       [5]
+#   hc atf atr xtd     ab atd     front -> ab, then drive -> drive arm
+#   hc atr atd xtd     ab atf     drive -> ab, then front -> FC
+#   hc atf atd xtd     ab atr     coupled: one-dimensional root find
+#   ab atf atr xtd     hc atd     front -> hc, then drive -> drive arm
+#   ab atf atd xtd     hc atr     drive -> RC, then front -> hc
+#
+#   [1] wheel_ticks_for_curb(), inverse_kinematics(fc_tick=...)
+#   [2] inverse_kinematics(rc_tick=...)   [3] inverse_kinematics(drive_tick=...)
+#   [4] inverse_kinematics()              [5] estimate()
+#
+# Two combinations cannot be solved, because one equation is left with no
+# unknown and the other with two: (hc ab atf atr -> atd xtd) and
+# (ab atd atr xtd -> hc atf).  Any combination that solves for xtd divides
+# by sin(ab), so it is ill-conditioned near level.
+#
+# drive_height selects the contact state; the rear caster stays on its
+# surface throughout:
+#   0      drive wheels on the road, front caster on the curb top: the forward
+#          model's own state.  A negative hc is a drop (descent).
+#   hc     drive wheels on the curb top as well (ascend kf2 touch-down).
+#   > hc   drive wheels lifted that far above the road (kf0/kf1 clearance).
+
+#: Soft limits per axis.  The lower ends are set by runCalibration() in
+#: Base.ino after homing (20 ticks for RC, FC, ML and MR, 100 for the
+#: carriages), and MotorBase::update() clamps position targets to them, so a
+#: target of FC = 0, the top of the front-caster travel, ends at 20.  The
+#: upper ends live in the Teensy's EEPROM; these are the placeholders from
+#: joint_converter.py.
+TICK_LIMITS: Dict[KeyframeIndex, Tuple[float, float]] = {
+    KeyframeIndex.RC: (20.0, 900.0),
+    KeyframeIndex.FC: (20.0, 900.0),
+    KeyframeIndex.ML: (20.0, 700.0),
+    KeyframeIndex.MR: (20.0, 700.0),
+    KeyframeIndex.ML_CARRIAGE: (100.0, 12000.0),
+    KeyframeIndex.MR_CARRIAGE: (100.0, 12000.0),
+}
+
+#: Tick ranges covered by TEST_POSES.  Outside them the calibration is
+#: extrapolated.
+CALIBRATED_TICK_RANGE: Dict[KeyframeIndex, Tuple[float, float]] = {
+    KeyframeIndex.RC: (0.0, 865.0),
+    KeyframeIndex.FC: (0.0, 914.0),
+    KeyframeIndex.ML: (0.0, 405.0),
+    KeyframeIndex.MR: (0.0, 405.0),
+    KeyframeIndex.ML_CARRIAGE: (-4.0, 6001.0),
+    KeyframeIndex.MR_CARRIAGE: (-4.0, 6001.0),
+}
+
+_AXIS_NAMES = {
+    KeyframeIndex.RC: "RC (rear caster arm)",
+    KeyframeIndex.FC: "FC (front caster arm)",
+    KeyframeIndex.ML: "ML (left drive arm)",
+    KeyframeIndex.MR: "MR (right drive arm)",
+    KeyframeIndex.ML_CARRIAGE: "ML carriage",
+    KeyframeIndex.MR_CARRIAGE: "MR carriage",
+}
+
+
+def joints_to_ticks(
+    joints: JointState, cal: Calibration = DEFAULT_CALIBRATION
+) -> Tuple[float, float, float, float]:
+    """Inverse of ticks_to_joints: joint coordinates -> (atf, atd, atr, xtd)."""
+    return (
+        (joints.af - cal.af_offset) / cal.af_slope,
+        (joints.ad - cal.ad_offset) / cal.ad_slope,
+        (joints.ar - cal.ar_offset) / cal.ar_slope,
+        (joints.xd / cal.carriage_unit_in_inches - cal.xd_offset) / cal.xd_slope,
+    )
+
+
+@dataclass
+class InverseSolution:
+    """Encoder targets for a requested curb height and base tilt."""
+
+    hc: float  # requested front-caster height [inch]
+    ab: float  # requested base tilt [deg], + = nose up
+    drive_height: float  # requested drive-wheel bottom height [inch]
+    held: str  # "FC", "RC", "drive arm" or "scan"
+    joints: JointState  # af, ad, ar [deg], xd [inch]
+    ticks: Dict[KeyframeIndex, float]  # RC, FC, ML, MR and both carriages
+    front_residual: float  # curb_height() - hc                  [inch]
+    drive_residual: float  # closure_residual() - drive_height   [inch]
+    within_limits: bool  # every tick inside TICK_LIMITS
+    within_calibration: bool  # every tick inside CALIBRATED_TICK_RANGE
+    warnings: Tuple[str, ...] = ()
+
+    def keyframe_targets(self, include_carriage: bool = True) -> List[Optional[float]]:
+        """The ticks as a keyframe `targets` list, in KeyframeIndex order.
+
+        Absolute targets (relative = false).  Axes that do not set the
+        height (drive wheels, front-caster hubs) are None, i.e. inactive,
+        and so are the carriages when include_carriage is False.
+        """
+        out: List[Optional[float]] = [None] * len(KeyframeIndex)
+        carriages = (KeyframeIndex.ML_CARRIAGE, KeyframeIndex.MR_CARRIAGE)
+        for axis, value in self.ticks.items():
+            if include_carriage or axis not in carriages:
+                out[int(axis)] = round(value, 1)
+        return out
+
+    def report(self) -> str:
+        lines = [
+            f"front caster {self.hc:.3f} in, base tilt {self.ab:+.2f} deg, "
+            f"drive wheels {self.drive_height:.3f} in (held: {self.held})",
+            f"  joints: af={self.joints.af:7.2f}  ad={self.joints.ad:6.2f}  "
+            f"ar={self.joints.ar:6.2f} deg   xd={self.joints.xd:6.2f} in",
+        ]
+        for axis, value in self.ticks.items():
+            lines.append(f"  {_AXIS_NAMES[axis]:22s} {value:9.1f} ticks")
+        lines.append(
+            f"  residuals: front {self.front_residual:+.1e} in, "
+            f"drive {self.drive_residual:+.1e} in"
+        )
+        lines.append(
+            f"  within soft limits: {self.within_limits}; "
+            f"within calibrated range: {self.within_calibration}"
+        )
+        lines.extend(f"  WARNING: {w}" for w in self.warnings)
+        return "\n".join(lines)
+
+
+def _sin_solutions(s: float) -> Tuple[float, ...]:
+    """Both solutions of sin(x) = s in degrees, or () if |s| > 1."""
+    if abs(s) > 1.0:
+        return ()
+    x = math.degrees(math.asin(s))
+    return (x, 180.0 - x)
+
+
+def _range_miss(tick: float, bounds: Tuple[float, float], tol: float = 1e-6) -> float:
+    """How far a tick lies outside [lo, hi]; 0 inside (within `tol`)."""
+    lo, hi = bounds
+    if tick < lo - tol:
+        return lo - tick
+    if tick > hi + tol:
+        return tick - hi
+    return 0.0
+
+
+def _pick(
+    angles: Sequence[float], to_tick, bounds: Tuple[float, float]
+) -> Optional[float]:
+    """The candidate angle whose tick is inside, or nearest to, `bounds`."""
+    if not angles:
+        return None
+    centre = 0.5 * (bounds[0] + bounds[1])
+    return min(
+        angles,
+        key=lambda a: (_range_miss(to_tick(a), bounds), abs(to_tick(a) - centre)),
+    )
+
+
+def _intersect(a: Tuple[float, float], b: Tuple[float, float]) -> Tuple[float, float]:
+    lo, hi = max(a[0], b[0]), min(a[1], b[1])
+    return (lo, hi) if lo <= hi else a
+
+
+def inverse_kinematics(
+    hc: float,
+    ab: float,
+    *,
+    fc_tick: Optional[float] = None,
+    rc_tick: Optional[float] = None,
+    drive_tick: Optional[float] = None,
+    carriage_tick: float = 100.0,
+    drive_height: float = 0.0,
+    geom: Geometry = DEFAULT_GEOMETRY,
+    cal_left: Calibration = DEFAULT_CALIBRATION,
+    cal_right: Optional[Calibration] = None,
+    ac_deg: float = 0.0,
+    allowed: Optional[Dict[KeyframeIndex, Tuple[float, float]]] = None,
+    scan_step: float = 0.5,
+) -> InverseSolution:
+    """Encoder ticks that put the front caster at `hc` with the base at `ab`.
+
+    hc            front-caster bottom above the rear caster's surface [inch]:
+                  the curb height with the caster on the curb, negative for
+                  a drop (descent)
+    ab            base tilt relative to that surface [deg], positive = nose up
+    fc_tick / rc_tick / drive_tick
+                  hold one arm at these ticks and solve the other two (see the
+                  combination table above).  Give at most one; with none, the
+                  rear arm is scanned in `scan_step` tick steps and the pose
+                  furthest from the ends of the allowed ranges is kept.
+    carriage_tick carriage ticks, held fixed (default 100, the firmware's
+                  lower limit after homing)
+    drive_height  drive-wheel bottom above the rear caster's surface [inch]
+                  (0 on the road, hc on the curb, more when lifted)
+    cal_left/right
+                  per-side calibration.  FC, RC and all joint angles use
+                  cal_left; cal_right only changes the MR and right-carriage
+                  ticks.  Both sides get the same angles (no roll).
+    allowed       tick ranges used to choose between the two solutions of
+                  each equation and to bound the scan; default: TICK_LIMITS
+                  intersected with CALIBRATED_TICK_RANGE
+
+    Raises ValueError if the pose cannot be reached.  The result says
+    whether every tick is inside TICK_LIMITS and the calibrated range.
+    """
+    held = [
+        name
+        for name, value in (("FC", fc_tick), ("RC", rc_tick), ("drive arm", drive_tick))
+        if value is not None
+    ]
+    if len(held) > 1:
+        raise ValueError(
+            "hold at most one of fc_tick / rc_tick / drive_tick:"
+            " with two held, hc and ab over-determine the pose"
+        )
+    cal = cal_left
+    if cal_right is None:
+        cal_right = cal_left
+    if allowed is None:
+        allowed = {
+            k: _intersect(TICK_LIMITS[k], CALIBRATED_TICK_RANGE[k]) for k in TICK_LIMITS
+        }
+
+    a = ab * DEG
+    xd = (cal.xd_slope * carriage_tick + cal.xd_offset) * cal.carriage_unit_in_inches
+    # front:  Lr*sin(a+ar) + Lf*sin(a+af) = front_rest
+    front_rest = (
+        hc
+        - geom.Rr
+        + geom.Rf * math.cos(ac_deg * DEG)
+        - geom.Lb * math.sin(a)
+        + geom.yr * math.cos(a)
+    )
+    # drive:  Lr*sin(a+ar) + Ld*sin(a-ad) = drive_rest
+    drive_rest = (
+        drive_height
+        + geom.C
+        - (geom.Lb - xd) * math.sin(a)
+        - (geom.yd - geom.yr) * math.cos(a)
+    )
+
+    def tick_f(af):
+        return (af - cal.af_offset) / cal.af_slope
+
+    def tick_d(ad):
+        return (ad - cal.ad_offset) / cal.ad_slope
+
+    def tick_r(ar):
+        return (ar - cal.ar_offset) / cal.ar_slope
+
+    def rear_from_front(af):
+        s = (front_rest - geom.Lf * math.sin(a + af * DEG)) / geom.Lr
+        return _pick(
+            [x - ab for x in _sin_solutions(s)], tick_r, allowed[KeyframeIndex.RC]
+        )
+
+    def front_from_rear(ar):
+        s = (front_rest - geom.Lr * math.sin(a + ar * DEG)) / geom.Lf
+        return _pick(
+            [x - ab for x in _sin_solutions(s)], tick_f, allowed[KeyframeIndex.FC]
+        )
+
+    def drive_from_rear(ar):
+        s = (drive_rest - geom.Lr * math.sin(a + ar * DEG)) / geom.Ld
+        return _pick(
+            [ab - x for x in _sin_solutions(s)], tick_d, allowed[KeyframeIndex.ML]
+        )
+
+    def rear_from_drive(ad):
+        s = (drive_rest - geom.Ld * math.sin(a - ad * DEG)) / geom.Lr
+        return _pick(
+            [x - ab for x in _sin_solutions(s)], tick_r, allowed[KeyframeIndex.RC]
+        )
+
+    def margin(af, ad, ar):
+        """Smallest distance to a range end, as a fraction of the range."""
+        worst = math.inf
+        mr_tick = (ad - cal_right.ad_offset) / cal_right.ad_slope
+        for axis, tick in (
+            (KeyframeIndex.FC, tick_f(af)),
+            (KeyframeIndex.ML, tick_d(ad)),
+            (KeyframeIndex.MR, mr_tick),
+            (KeyframeIndex.RC, tick_r(ar)),
+        ):
+            lo, hi = allowed[axis]
+            worst = min(
+                worst,
+                (min(tick - lo, hi - tick) / (hi - lo)) if hi > lo else -abs(tick - lo),
+            )
+        return worst
+
+    where = f"hc={hc} in, ab={ab:+.2f} deg, drive_height={drive_height} in"
+    if fc_tick is not None:
+        af = cal.af_slope * fc_tick + cal.af_offset
+        ar = rear_from_front(af)
+        if ar is None:
+            raise ValueError(
+                f"{where}: out of reach of the rear caster arm "
+                f"with FC at {fc_tick} ticks"
+            )
+        ad = drive_from_rear(ar)
+        if ad is None:
+            raise ValueError(
+                f"{where}: out of reach of the drive arm with FC " f"at {fc_tick} ticks"
+            )
+    elif rc_tick is not None:
+        ar = cal.ar_slope * rc_tick + cal.ar_offset
+        ad = drive_from_rear(ar)
+        af = front_from_rear(ar)
+        if ad is None or af is None:
+            arm = "drive arm" if ad is None else "front caster arm"
+            raise ValueError(
+                f"{where}: out of reach of the {arm} with RC at " f"{rc_tick} ticks"
+            )
+    elif drive_tick is not None:
+        ad = cal.ad_slope * drive_tick + cal.ad_offset
+        ar = rear_from_drive(ad)
+        af = None if ar is None else front_from_rear(ar)
+        if ar is None or af is None:
+            arm = "rear caster arm" if ar is None else "front caster arm"
+            raise ValueError(
+                f"{where}: out of reach of the {arm} with the "
+                f"drive arm at {drive_tick} ticks"
+            )
+    else:
+        held = ["scan"]
+        lo, hi = allowed[KeyframeIndex.RC]
+        best = None
+        n = max(1, int(round((hi - lo) / scan_step)))
+        for i in range(n + 1):
+            ar_i = cal.ar_slope * (lo + (hi - lo) * i / n) + cal.ar_offset
+            ad_i = drive_from_rear(ar_i)
+            af_i = None if ad_i is None else front_from_rear(ar_i)
+            if af_i is None:
+                continue
+            score = margin(af_i, ad_i, ar_i)
+            if best is None or score > best[0]:
+                best = (score, af_i, ad_i, ar_i)
+        if best is None:
+            raise ValueError(
+                f"{where}: no rear-arm setting in "
+                f"{lo:.0f}-{hi:.0f} ticks reaches it"
+            )
+        _, af, ad, ar = best
+
+    joints = JointState(af=af, ad=ad, ar=ar, xd=xd)
+    atf_t, atd_t, atr_t, _ = joints_to_ticks(joints, cal)
+    ticks = {
+        KeyframeIndex.RC: atr_t,
+        KeyframeIndex.FC: atf_t,
+        KeyframeIndex.ML: atd_t,
+        KeyframeIndex.MR: (ad - cal_right.ad_offset) / cal_right.ad_slope,
+        KeyframeIndex.ML_CARRIAGE: float(carriage_tick),
+        KeyframeIndex.MR_CARRIAGE: (
+            xd / cal_right.carriage_unit_in_inches - cal_right.xd_offset
+        )
+        / cal_right.xd_slope,
+    }
+    # Report a held arm with exactly the requested value (no round-off).
+    if fc_tick is not None:
+        ticks[KeyframeIndex.FC] = float(fc_tick)
+    elif rc_tick is not None:
+        ticks[KeyframeIndex.RC] = float(rc_tick)
+    elif drive_tick is not None:
+        ticks[KeyframeIndex.ML] = float(drive_tick)
+
+    warnings = []
+    for axis, tick in ticks.items():
+        lo_l, hi_l = TICK_LIMITS[axis]
+        lo_c, hi_c = CALIBRATED_TICK_RANGE[axis]
+        if tick < lo_l - 1e-6:
+            warnings.append(
+                f"{_AXIS_NAMES[axis]} {tick:.1f} ticks is below "
+                f"the firmware's lower limit {lo_l:.0f}; after "
+                f"homing the motor stops at {lo_l:.0f}"
+            )
+        elif tick > hi_l + 1e-6:
+            warnings.append(
+                f"{_AXIS_NAMES[axis]} {tick:.1f} ticks is above "
+                f"the soft limit {hi_l:.0f}"
+            )
+        elif _range_miss(tick, (lo_c, hi_c)) > 0:
+            warnings.append(
+                f"{_AXIS_NAMES[axis]} {tick:.1f} ticks is outside "
+                f"the calibrated range {lo_c:.0f}-{hi_c:.0f} "
+                f"(extrapolated)"
+            )
+    if (
+        cal_right.af_slope,
+        cal_right.af_offset,
+        cal_right.ar_slope,
+        cal_right.ar_offset,
+    ) != (cal.af_slope, cal.af_offset, cal.ar_slope, cal.ar_offset):
+        warnings.append(
+            "cal_right differs for FC/RC; those shared arms use " "cal_left"
+        )
+
+    return InverseSolution(
+        hc=hc,
+        ab=ab,
+        drive_height=drive_height,
+        held=held[0],
+        joints=joints,
+        ticks=ticks,
+        front_residual=curb_height(ab, joints, geom, ac_deg) - hc,
+        drive_residual=closure_residual(ab, joints, geom) - drive_height,
+        within_limits=all(
+            _range_miss(t, TICK_LIMITS[k]) == 0 for k, t in ticks.items()
+        ),
+        within_calibration=all(
+            _range_miss(t, CALIBRATED_TICK_RANGE[k]) == 0 for k, t in ticks.items()
+        ),
+        warnings=tuple(warnings),
+    )
+
+
+def wheel_ticks_for_curb(
+    hc: float,
+    body_angle: float,
+    fc_tick: float = 0.0,
+    carriage_tick: float = 100.0,
+    drive_height: float = 0.0,
+    **kwargs,
+) -> InverseSolution:
+    """Ticks for every actuator from a curb height, a body angle and the FC.
+
+    hc            curb height [inch]: the front caster sits on the curb top,
+                  the drive wheels and the rear caster on the road
+    body_angle    base tilt [deg], positive = nose up
+    fc_tick       front caster arm ticks (default 0, the top of its travel;
+                  the firmware stops it at 20 after homing, so pass 20 to
+                  plan with the pose the robot will really reach)
+    carriage_tick the fourth input the pose needs (see section 7); default
+                  100, the firmware's lower limit.  At body_angle = 0 it has
+                  no effect on the heights.
+    drive_height  0 = drive wheels on the road; see inverse_kinematics()
+
+    Returns the InverseSolution: `.ticks` holds RC, FC, ML, MR and both
+    carriages, `.keyframe_targets()` the same as a keyframe targets list.
+    Other keyword arguments go to inverse_kinematics().
+    """
+    return inverse_kinematics(
+        hc,
+        body_angle,
+        fc_tick=fc_tick,
+        carriage_tick=carriage_tick,
+        drive_height=drive_height,
+        **kwargs,
+    )
+
+
+def _ik_cli(argv: Sequence[str]) -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="curb_height_model.py ik",
+        description="Encoder ticks for a curb height and a base tilt.  By "
+        "default the front caster arm is held at 0 ticks.",
+    )
+    parser.add_argument(
+        "hc", type=float, help="curb height [inch], negative for a drop"
+    )
+    parser.add_argument("ab", type=float, help="base tilt [deg], positive = nose up")
+    hold = parser.add_mutually_exclusive_group()
+    hold.add_argument(
+        "--fc",
+        type=float,
+        help="hold the front caster arm at these ticks " "(the default, at 0)",
+    )
+    hold.add_argument(
+        "--rc", type=float, help="hold the rear caster arm at these ticks"
+    )
+    hold.add_argument(
+        "--drive", type=float, help="hold the drive-wheel arms at these ticks"
+    )
+    hold.add_argument(
+        "--scan",
+        action="store_true",
+        help="hold nothing; scan RC for the widest margins",
+    )
+    parser.add_argument(
+        "--carriage", type=float, default=100.0, help="carriage ticks (default 100)"
+    )
+    parser.add_argument(
+        "--drive-height",
+        type=float,
+        default=0.0,
+        help="drive-wheel bottom above the road [inch]",
+    )
+    args = parser.parse_args(argv)
+    fc = args.fc
+    if fc is None and args.rc is None and args.drive is None and not args.scan:
+        fc = 0.0
+    try:
+        sol = inverse_kinematics(
+            args.hc,
+            args.ab,
+            fc_tick=fc,
+            rc_tick=args.rc,
+            drive_tick=args.drive,
+            carriage_tick=args.carriage,
+            drive_height=args.drive_height,
+        )
+    except ValueError as err:
+        raise SystemExit(f"unreachable: {err}")
+    print(sol.report())
+    print("keyframe targets:", sol.keyframe_targets())
+
+
 if __name__ == "__main__":
     import sys
 
     if len(sys.argv) > 1 and sys.argv[1] == "fit":
         _fit_demo()
+    elif len(sys.argv) > 1 and sys.argv[1] == "ik":
+        _ik_cli(sys.argv[2:])
     else:
         _self_test()

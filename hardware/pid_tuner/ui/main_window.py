@@ -469,7 +469,7 @@ class MainWindow(QMainWindow):
         )
         layout.addWidget(self._curb_indicator)
         self._curb_approach_btn = CurbApproachButton(
-            self._luci_client, self._curb_indicator
+            self._luci_client, self._curb_indicator, self._serial_handler
         )
         layout.addWidget(self._curb_approach_btn)
 

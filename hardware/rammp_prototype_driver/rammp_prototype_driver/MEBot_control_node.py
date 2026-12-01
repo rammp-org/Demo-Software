@@ -899,7 +899,8 @@ class MEBotControlNode(Node):
             time.sleep(3)
 
             # waiting for user to get front caster off curb
-            while self.FC_loadcell < 150:
+            init_val = self.FC_loadcell
+            while abs(init_val - self.FC_loadcell) < 100:
                 if goal.is_cancel_requested:
                     goal.canceled()
                     result.success = False

@@ -1,10 +1,11 @@
 """
 Curb detection indicator (display only).
 
-Mirrors the descend check in MEBot_control_node.curb_traverse_action_callback:
+Mirrors the ascend check in MEBot_control_node.curb_traverse_action_callback
+(waiting for the user to hit the front caster on the curb):
 
     init_val = self.FC_loadcell
-    while abs(init_val - self.FC_loadcell) < 100:
+    while abs(init_val - self.FC_loadcell) < 35:
 
 A curb is shown as detected while the FC load cell has moved at least
 CURB_DETECT_FC_LOAD_DELTA from a baseline.  The baseline is the first reading
@@ -22,8 +23,8 @@ from .theme import THEME
 from .scaling import SIZES
 from ..data.data_store import DataStore
 
-# Same threshold as MEBot_control_node.py line 903 (curb descend)
-CURB_DETECT_FC_LOAD_DELTA = 100.0
+# Same threshold as MEBot_control_node.py line 867 (curb ascend)
+CURB_DETECT_FC_LOAD_DELTA = 35.0
 
 
 class CurbDetectionIndicator(QWidget):

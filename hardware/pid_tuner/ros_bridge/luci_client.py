@@ -26,6 +26,10 @@ JOYSTICK_MSG_TYPE = "luci_messages/msg/LuciJoystick"
 SET_AUTO_SERVICE = "/luci/set_auto_remote_input"
 REMOVE_AUTO_SERVICE = "/luci/remove_auto_remote_input"
 
+# Curb approach: same cap as MEBot_control_node._send_joystick while
+# cap_user_speed is set (forward_back = min(user_fb, 15), left_right = 0)
+CURB_APPROACH_MAX_FB = 15
+
 
 def _compute_zone(fb: int, lr: int) -> int:
     if fb == 0 and lr == 0:
@@ -76,6 +80,27 @@ class LuciClient(QObject):
         self._gamepad_fb = 0
         self._gamepad_lr = 0
         self._carriage_return_direction = 0
+        self._curb_approach = False
+        self._curb_hold = False
+
+    @property
+    def curb_approach(self) -> bool:
+        return self._curb_approach
+
+    @property
+    def curb_hold(self) -> bool:
+        """True once a curb was detected during curb approach: wheels stopped."""
+        return self._curb_hold
+
+    def set_curb_approach(self, enabled: bool) -> None:
+        """Cap forward speed and disable left/right; False restores normal driving."""
+        self._curb_approach = bool(enabled)
+        self._curb_hold = False
+
+    def hold_for_curb(self) -> None:
+        """Ignore all drive input and stop the wheels until curb approach ends."""
+        if self._curb_approach:
+            self._curb_hold = True
 
     @property
     def carriage_return_direction(self) -> int:
@@ -196,6 +221,12 @@ class LuciClient(QObject):
             if self._carriage_return_direction != 0:
                 fb = self._carriage_return_direction
                 lr = 0
+            if self._curb_approach:
+                if self._curb_hold:
+                    fb, lr = 0, 0
+                else:
+                    fb = min(fb, CURB_APPROACH_MAX_FB)
+                    lr = 0
             self._topic.publish(
                 roslibpy.Message(
                     {
@@ -236,4 +267,6 @@ class LuciClient(QObject):
                 pass
         self._connected = False
         self._auto_input_enabled = False
+        self._curb_approach = False
+        self._curb_hold = False
         self.connected_changed.emit(False)

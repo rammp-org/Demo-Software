@@ -38,6 +38,7 @@ from pid_tuner.ui.config_viewer import ConfigViewerWidget
 from pid_tuner.ui.serial_console import SerialConsole
 from pid_tuner.ui.state_indicator import StateIndicator
 from pid_tuner.ui.curb_detection_indicator import CurbDetectionIndicator
+from pid_tuner.ui.curb_approach_button import CurbApproachButton
 from pid_tuner.ui.encoder_overview import EncoderOverview
 from pid_tuner.ui.drive_wheel_display import DriveWheelDisplay
 from pid_tuner.ui.sequence_editor import SequenceEditor
@@ -467,6 +468,10 @@ class MainWindow(QMainWindow):
             self._curb_indicator.reset_baseline
         )
         layout.addWidget(self._curb_indicator)
+        self._curb_approach_btn = CurbApproachButton(
+            self._luci_client, self._curb_indicator
+        )
+        layout.addWidget(self._curb_approach_btn)
 
         # State indicator (right side of top bar)
         self._state_indicator = StateIndicator()

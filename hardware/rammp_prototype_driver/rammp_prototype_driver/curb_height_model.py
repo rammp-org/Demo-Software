@@ -1711,7 +1711,7 @@ def inverse_kinematics(
     ticks = {
         KeyframeIndex.RC: atr_t,
         KeyframeIndex.FC: atf_t,
-        KeyframeIndex.ML: atd_t,
+        KeyframeIndex.ML: atd_t + 50,  # offset bc ml always lower than mr
         KeyframeIndex.MR: (ad - cal_right.ad_offset) / cal_right.ad_slope,
         KeyframeIndex.ML_CARRIAGE: float(carriage_tick),
         KeyframeIndex.MR_CARRIAGE: (

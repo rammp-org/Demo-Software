@@ -3,9 +3,9 @@ LUCI curb height readout.
 
 LuciCurbHeightMonitor calls get_curb_height() from the ROS driver's
 line_fits_stream.py over and over in a background thread and emits each
-result; LuciCurbHeightDisplay shows it in the top bar as the curb height or
-"No curb detected".  The height already has the driver's offset subtracted,
-so it matches what MEBot_control_node uses.  Nothing is sent to the robot.
+result; LuciCurbHeightDisplay shows it in the top bar as the actual (sensor)
+and offset curb heights, or "No curb detected".  The offset height is what
+MEBot_control_node uses.  Nothing is sent to the robot.
 """
 
 import threading
@@ -108,10 +108,14 @@ class LuciCurbHeightDisplay(QWidget):
     @pyqtSlot(object)
     def _on_updated(self, result):
         if isinstance(result, (int, float)):
+            # get_curb_height() returns the average minus the driver's offset
+            offset_in = self._monitor.line_fits_stream.CURB_HEIGHT_OFFSET_IN
             self._show(
-                f"Curb height: {result:.2f} in",
+                f"Curb height: {result + offset_in:.2f} in actual, "
+                f"{result:.2f} in offset",
                 THEME.green,
-                "Average of 10 LUCI readings minus the driver's offset",
+                "Actual: average of 10 LUCI readings.  Offset: actual minus "
+                f"{offset_in:g} in, the height the curb pose is solved for.",
             )
         else:
             self._show("No curb detected", THEME.overlay0, str(result))

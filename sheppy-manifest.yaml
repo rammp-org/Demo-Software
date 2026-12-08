@@ -42,6 +42,7 @@ nodes:
         launch_file: control_node.launch.py
         params:
           serial_port: /dev/ttyACM0
+          chair_ip: 10.2.10.3
       - id: mock
         kind: executable
         machine: jetson

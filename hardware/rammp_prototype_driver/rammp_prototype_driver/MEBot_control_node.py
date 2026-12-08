@@ -23,6 +23,7 @@ from .joint_converter import BASE_JOINT_ORDER, JOINT_CONVERSIONS
 from .keyframe import NUM_MOTORS, Keyframe
 from .protocol import ProtocolEncoder, ProtocolParser, SeqGuardTrigData
 from .curb_height_model import wheel_ticks_for_curb
+from .line_fits_stream import CurbHeightError, get_curb_height
 
 # LUCI STUFF
 JS_FRONT = 0
@@ -80,12 +81,33 @@ SEAT_DELTAS: dict[int, list[float]] = {
     SeatCommand.RESET: [300.0, 25.0, 132.0, 112.0, 100.0, 100.0, 0.0, 0.0],
 }
 
+# Curb ascend
+# Calibration position: where runCalibration() in Base.ino homes RC, FC, ML,
+# MR and the carriages, i.e. their lower soft limits after homing.  A lower
+# target is clamped to the limit and the step only ends on the settle timeout.
+# Order: RC, FC, ML, MR, ML_Carriage, MR_Carriage
+CALIBRATION_POSE_TARGETS = [20.0, 20.0, 20.0, 20.0, 100.0, 100.0]
+CURB_FC_TICK = 90.0  # FC position the curb pose is solved around
+CURB_BODY_ANGLE_DEG = 0.0
+CURB_MOVE_DURATION_MS = 2000
+# A step that is already in place can start and finish between polls, so
+# waiting for it to start gives up after SEQ_START_TIMEOUT_S.
+SEQ_START_TIMEOUT_S = 1.0
+SEQ_FINISH_TIMEOUT_S = 20.0
+
 
 def _load_keyframes_from_json(json_path: str) -> list[Keyframe]:
     with open(json_path, "r") as f:
         data = json.load(f)
     keyframes_data = data.get("keyframes", data if isinstance(data, list) else [])
     return [Keyframe.from_dict(d) for d in keyframes_data]
+
+
+def _absolute_keyframe(label: str, targets: list) -> Keyframe:
+    """Absolute-position keyframe; motors past the end of targets are inactive."""
+    return Keyframe.from_dict(
+        {"label": label, "targets": list(targets), "duration_ms": CURB_MOVE_DURATION_MS}
+    )
 
 
 def _build_seat_keyframe(deltas: list[float], duration_ms: int, command) -> Keyframe:
@@ -175,6 +197,12 @@ class MEBotControlNode(Node):
         self.declare_parameter("serial_port", "/dev/ttyACM0")
         serial_port = (
             self.get_parameter("serial_port").get_parameter_value().string_value
+        )
+
+        # LUCI sensor server, for the curb height measurement
+        self.declare_parameter("chair_ip", "10.2.10.3")
+        self.chair_ip = (
+            self.get_parameter("chair_ip").get_parameter_value().string_value
         )
 
         try:
@@ -805,6 +833,44 @@ class MEBotControlNode(Node):
                 )
             self._js_warn_count = 0
 
+    def _run_keyframes_and_wait(self, goal, keyframes: list[Keyframe]):
+        """Send keyframes and block until the sequence finishes.
+
+        Returns None when it finishes, "canceled" if the goal is canceled, or
+        the reason it did not finish in time.
+        """
+        self.send_sequence(keyframes, auto_run=True)
+        start = time.monotonic()
+        while self.seq_mode == 0 and time.monotonic() - start < SEQ_START_TIMEOUT_S:
+            if goal.is_cancel_requested:
+                return "canceled"
+            time.sleep(0.01)
+        while self.seq_mode != 0:
+            if goal.is_cancel_requested:
+                return "canceled"
+            if time.monotonic() - start > SEQ_FINISH_TIMEOUT_S:
+                reason = f"sequence did not finish within {SEQ_FINISH_TIMEOUT_S:g} s"
+                self.get_logger().warn(f"{keyframes[0].label}: {reason}")
+                return reason
+            time.sleep(0.01)
+        return None
+
+    def _end_curb_traverse(self, goal, result, reason: str):
+        """Cancel or abort the goal and give control back to the user."""
+        if reason == "canceled":
+            goal.canceled()
+        else:
+            goal.abort()
+        result.success = False
+        result.message = reason
+        self.user_control_enabled = True
+        self.cap_user_speed = False
+        self.write_serial_data(ProtocolEncoder.enter_sequence_mode(False))
+        self.write_serial_data("z\n")
+        self.write_serial_data("c\n")
+        self.disable_remote_input()
+        return result
+
     def curb_traverse_action_callback(self, goal):
         self.enable_remote_input()
 
@@ -813,54 +879,54 @@ class MEBotControlNode(Node):
         result = CurbTraverse.Result()
 
         if goal.request.direction == 1:
-            # send first kf to get chair at height to detect curb
-            json_path = (
-                get_package_share_directory("rammp_prototype_driver")
-                + "/config/ascend_approach.json"
+            # measure the curb from the calibration position
+            err = self._run_keyframes_and_wait(
+                goal,
+                [_absolute_keyframe("Calibration position", CALIBRATION_POSE_TARGETS)],
             )
-            keyframes = _load_keyframes_from_json(json_path)
-            self.send_sequence(keyframes, auto_run=True)
-            time.sleep(3.0)  # wait for chair to get in position
+            if err:
+                return self._end_curb_traverse(goal, result, err)
 
             try:
-                sol = wheel_ticks_for_curb(6.0, 8.0, fc_tick=self.FC_pos)
-            except ValueError as err:
+                curb_height_in = get_curb_height(self.chair_ip)
+            except CurbHeightError as e:
+                self.get_logger().warn(f"Curb height could not be determined: {e}")
+                return self._end_curb_traverse(
+                    goal, result, "curb height could not be determined"
+                )
+            self.get_logger().info(f"Curb height: {curb_height_in:.2f} in")
+
+            # move FC into place, then solve the rest of the pose around it
+            err = self._run_keyframes_and_wait(
+                goal,
+                [_absolute_keyframe(f"FC to {CURB_FC_TICK:g}", [None, CURB_FC_TICK])],
+            )
+            if err:
+                return self._end_curb_traverse(goal, result, err)
+
+            try:
+                sol = wheel_ticks_for_curb(
+                    curb_height_in, CURB_BODY_ANGLE_DEG, fc_tick=self.FC_pos
+                )
+            except ValueError as e:
                 sol = None
-                self.get_logger().error(f"Curb pose unreachable: {err}")
+                self.get_logger().error(f"Curb pose unreachable: {e}")
             if sol is None or not sol.within_limits:
                 if sol is not None:
                     self.get_logger().error("; ".join(sol.warnings))
-                goal.abort()
-                result.success = False
-                self.user_control_enabled = True
-                self.cap_user_speed = False
-                self.write_serial_data(ProtocolEncoder.enter_sequence_mode(False))
-                self.write_serial_data("z\n")
-                self.write_serial_data("c\n")
-                self.disable_remote_input()
-                return result
-            # need to add check positions are within limits
-            kf = Keyframe.from_dict(
-                {
-                    "label": "6 in curb pose",
-                    "targets": sol.keyframe_targets(include_carriage=False),
-                    "duration_ms": 2000,
-                }
-            )
-            self.send_sequence([kf], auto_run=True)
+                return self._end_curb_traverse(goal, result, "curb pose unreachable")
 
-            time.sleep(3.0)  # wait for sequence to start
-            while self.seq_mode != 0:  # while kf is running
-                time.sleep(0.01)
-                if goal.is_cancel_requested:
-                    goal.canceled()
-                    result.success = False
-                    self.user_control_enabled = True
-                    self.write_serial_data(ProtocolEncoder.enter_sequence_mode(False))
-                    self.write_serial_data("z\n")
-                    self.write_serial_data("c\n")
-                    self.disable_remote_input()
-                    return result
+            err = self._run_keyframes_and_wait(
+                goal,
+                [
+                    _absolute_keyframe(
+                        f"{curb_height_in:.1f} in curb pose",
+                        sol.keyframe_targets(include_carriage=False),
+                    )
+                ],
+            )
+            if err:
+                return self._end_curb_traverse(goal, result, err)
 
             self.write_serial_data("s:0.2000\n")
             # waiting for user to hit front caster on curb

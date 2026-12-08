@@ -39,6 +39,10 @@ from pid_tuner.ui.serial_console import SerialConsole
 from pid_tuner.ui.state_indicator import StateIndicator
 from pid_tuner.ui.curb_detection_indicator import CurbDetectionIndicator
 from pid_tuner.ui.curb_approach_button import CurbApproachControl
+from pid_tuner.ui.luci_curb_height_display import (
+    LuciCurbHeightDisplay,
+    LuciCurbHeightMonitor,
+)
 from pid_tuner.ui.encoder_overview import EncoderOverview
 from pid_tuner.ui.drive_wheel_display import DriveWheelDisplay
 from pid_tuner.ui.sequence_editor import SequenceEditor
@@ -71,6 +75,7 @@ class MainWindow(QMainWindow):
         self._data_store = DataStore()
         self._serial_handler = SerialHandler()
         self._luci_client = LuciClient(self)
+        self._luci_curb_monitor = LuciCurbHeightMonitor(parent=self)
         self._ros_thread = None
         self._ros_node = None
         self._keepalive_timer = QTimer(self)
@@ -94,6 +99,7 @@ class MainWindow(QMainWindow):
 
         self._setup_ui()
         self._setup_status_bar()
+        self._luci_curb_monitor.start()
 
         # Restore saved settings (or default to maximized)
         self._restore_settings()
@@ -227,7 +233,11 @@ class MainWindow(QMainWindow):
         )
         self._right_tabs.addTab(self._control_panel, "Controls")
 
-        self._sequence_editor = SequenceEditor(self._data_store, self._serial_handler)
+        self._sequence_editor = SequenceEditor(
+            self._data_store,
+            self._serial_handler,
+            curb_monitor=self._luci_curb_monitor,
+        )
         self._right_tabs.addTab(self._sequence_editor, "Sequences")
 
         self._config_viewer = ConfigViewerWidget(self._data_store, self._serial_handler)
@@ -462,6 +472,9 @@ class MainWindow(QMainWindow):
 
         layout.addStretch()
 
+        # LUCI curb height (display only; polls the LUCI sensor)
+        layout.addWidget(LuciCurbHeightDisplay(self._luci_curb_monitor))
+
         # Curb detection (display only; FC load cell, same check as the ROS node)
         self._curb_indicator = CurbDetectionIndicator(self._data_store)
         self._serial_handler.connection_changed.connect(
@@ -682,6 +695,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, a0):
         self._save_settings()
+        self._luci_curb_monitor.stop()
         self._drive_wheel_display.shutdown()
         self._serial_handler.disconnect_port()
         if a0 is not None:

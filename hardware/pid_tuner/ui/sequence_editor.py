@@ -8,11 +8,9 @@ All sequence slots use position interpolation during AUTO_CURB_CLIMBING.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
-import sys
-from pathlib import Path
+import threading
 from typing import List, Optional
 
 from PyQt6.QtWidgets import (
@@ -39,6 +37,8 @@ from ..data.data_store import DataStore
 from ..data.joint_config import get_fc_motor_sequence_names
 from ..serial_driver.serial_handler import SerialHandler
 from ..serial_driver.keyframe import Keyframe, NUM_MOTORS
+from ..utils.driver_modules import DRIVER_PACKAGE_DIR, load_driver_module
+from .luci_curb_height_display import LuciCurbHeightMonitor
 from .theme import THEME, JOINT_COLORS
 from .scaling import SIZES, scaled
 
@@ -83,44 +83,38 @@ CARRIAGE_RETURN_TOOLTIP = (
 
 # Curb-height pose: wheel_ticks_for_curb() from the ROS driver's
 # curb_height_model.py, with the base level and FC held where it is.
-CURB_HEIGHT_MODEL_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "rammp_prototype_driver"
-    / "rammp_prototype_driver"
-    / "curb_height_model.py"
-)
 CURB_HEIGHT_BODY_ANGLE_DEG = 0.0
 CURB_HEIGHT_MOVE_DURATION_MS = 2000
 CURB_HEIGHT_LABEL_PREFIX = "Curb height"
 FC_JOINT_ID = 2  # DataStore joints are 1-indexed: keyframe index 1 (FC) + 1
 
-_curb_height_model = None
+# Curb traverse setup: the ascend steps of
+# MEBot_control_node.curb_traverse_action_callback up to the curb pose.
+# Calibration position: the lower soft limits runCalibration() homes to.
+# Order: RC, FC, ML, MR, ML_Carriage, MR_Carriage
+CALIBRATION_POSE_TARGETS = [20.0, 20.0, 20.0, 20.0, 100.0, 100.0]
+CALIBRATION_POSE_LABEL = "Calibration position"
+CURB_FC_TICK = 90.0
+CURB_FC_LABEL = f"FC to {CURB_FC_TICK:g}"
+CURB_TRAVERSE_STEP_TIMEOUT_MS = 20000
 
 
-def _load_curb_height_model():
-    """Import curb_height_model.py from the ROS driver package.
+def _absolute_keyframe(label: str, targets: list) -> Keyframe:
+    """Absolute-position keyframe; motors past the end of targets are inactive."""
+    return Keyframe.from_dict(
+        {
+            "label": label,
+            "targets": list(targets),
+            "duration_ms": CURB_HEIGHT_MOVE_DURATION_MS,
+        }
+    )
 
-    Loaded by file path so the GUI uses the source-tree copy without the ROS
-    workspace sourced; falls back to the installed package otherwise.
-    """
-    global _curb_height_model
-    if _curb_height_model is None:
-        if CURB_HEIGHT_MODEL_PATH.is_file():
-            spec = importlib.util.spec_from_file_location(
-                "curb_height_model", CURB_HEIGHT_MODEL_PATH
-            )
-            module = importlib.util.module_from_spec(spec)
-            # dataclasses look the defining module up in sys.modules
-            sys.modules[spec.name] = module
-            try:
-                spec.loader.exec_module(module)
-            except Exception:
-                sys.modules.pop(spec.name, None)
-                raise
-        else:
-            from rammp_prototype_driver import curb_height_model as module
-        _curb_height_model = module
-    return _curb_height_model
+
+def _is_generated(kf: Keyframe) -> bool:
+    """True for keyframes the curb-height tools put in the table."""
+    return kf.label in (CALIBRATION_POSE_LABEL, CURB_FC_LABEL) or kf.label.startswith(
+        CURB_HEIGHT_LABEL_PREFIX
+    )
 
 
 class SequenceEditor(QWidget):
@@ -133,16 +127,20 @@ class SequenceEditor(QWidget):
 
     # Emitted when sequence mode should be activated on the robot
     sequence_mode_requested = pyqtSignal(bool)
+    # Curb traverse: get_curb_height() result from the measuring thread
+    _curb_height_measured = pyqtSignal(object)
 
     def __init__(
         self,
         data_store: DataStore,
         serial_handler: SerialHandler,
+        curb_monitor: Optional[LuciCurbHeightMonitor] = None,
         parent=None,
     ):
         super().__init__(parent)
         self._data_store = data_store
         self._serial_handler = serial_handler
+        self._curb_monitor = curb_monitor
         self._keyframes: List[Keyframe] = []
         self._current_file: Optional[str] = None
 
@@ -160,6 +158,20 @@ class SequenceEditor(QWidget):
         self._upload_timer.timeout.connect(self._on_upload_timeout)
         # Step into keyframe 0 once the upload is ACKed (curb-height pose)
         self._start_after_upload: bool = False
+
+        # Curb traverse: phase is None, "calibration", "measuring", "fc" or
+        # "pose"; a step counts as done once it reports idle after running.
+        self._traverse_phase: Optional[str] = None
+        self._traverse_step_started: bool = False
+        self._traverse_height_in: Optional[float] = None
+        self._traverse_timer = QTimer(self)
+        self._traverse_timer.setSingleShot(True)
+        self._traverse_timer.timeout.connect(
+            lambda: self._abort_traverse(
+                f"step did not finish within {CURB_TRAVERSE_STEP_TIMEOUT_MS // 1000} s"
+            )
+        )
+        self._curb_height_measured.connect(self._on_traverse_height_measured)
 
         self._setup_ui()
         self._wire_signals()
@@ -541,6 +553,31 @@ class SequenceEditor(QWidget):
         """)
         self._btn_curb_height.clicked.connect(self._on_go_to_curb_height)
         layout.addWidget(self._btn_curb_height)
+
+        layout.addSpacing(SIZES["spacing_medium"])
+
+        self._btn_curb_traverse = QPushButton()
+        self._btn_curb_traverse.setToolTip(
+            "Same steps as the curb ascend in the control node: move to the "
+            "calibration position, measure the curb height with LUCI, move FC "
+            f"to {CURB_FC_TICK:g}, then move to the curb-height pose. Click "
+            "again to cancel."
+        )
+        self._btn_curb_traverse.setStyleSheet(f"""
+            QPushButton {{
+                background-color: {THEME.teal};
+                color: {THEME.crust};
+                border-radius: 4px;
+                padding: 5px 12px;
+                font-weight: bold;
+                font-size: {SIZES["font_normal"]}pt;
+            }}
+            QPushButton:hover {{ background-color: {THEME.green}; }}
+            QPushButton:pressed {{ background-color: {THEME.teal}; }}
+            QPushButton:disabled {{ background-color: {THEME.surface1}; color: {THEME.overlay0}; }}
+        """)
+        self._btn_curb_traverse.clicked.connect(self._on_curb_traverse)
+        layout.addWidget(self._btn_curb_traverse)
 
         layout.addStretch()
         return bar
@@ -1000,10 +1037,7 @@ class SequenceEditor(QWidget):
     def _on_go_to_curb_height(self):
         """Upload and run one keyframe from wheel_ticks_for_curb()."""
         title = "Curb Height"
-        if self._upload_pending or self._robot_state != 0:
-            QMessageBox.information(
-                self, title, "Wait for the current upload or step to finish."
-            )
+        if self._busy(title):
             return
         try:
             height_in = float(self._edit_curb_height.text().strip())
@@ -1014,25 +1048,45 @@ class SequenceEditor(QWidget):
             QMessageBox.warning(self, title, "Connect to the robot first.")
             return
 
+        kf = self._solve_curb_pose(height_in, title)
+        if kf is None or not self._confirm_replace_sequence(title):
+            return
+        self._run_single_keyframe(kf)
+        rc, fc, ml, mr = kf.targets[:4]
+        self._set_status(
+            f"Uploading {kf.label}: RC {rc:.1f}, FC {fc:.1f}, "
+            f"ML {ml:.1f}, MR {mr:.1f}…"
+        )
+
+    def _busy(self, title: str) -> bool:
+        if self._upload_pending or self._robot_state != 0 or self._traverse_phase:
+            QMessageBox.information(
+                self, title, "Wait for the current upload or step to finish."
+            )
+            return True
+        return False
+
+    def _solve_curb_pose(self, height_in: float, title: str) -> Optional[Keyframe]:
+        """Keyframe for height_in with FC held where it is, or None if not sent."""
         fc_joint = self._data_store.get_joint(FC_JOINT_ID)
         if fc_joint is None or not fc_joint.positions:
             # Without telemetry FC would read 0 and be commanded to the top
             QMessageBox.warning(
                 self, title, "No FC position from telemetry yet; not sent."
             )
-            return
+            return None
         fc_tick = fc_joint.current_position
 
         try:
-            model = _load_curb_height_model()
+            model = load_driver_module("curb_height_model")
         except Exception as e:
             QMessageBox.critical(
                 self,
                 title,
                 f"Could not load curb_height_model.py:\n{e}\n\n"
-                f"Expected at {CURB_HEIGHT_MODEL_PATH}",
+                f"Expected in {DRIVER_PACKAGE_DIR}",
             )
-            return
+            return None
 
         try:
             sol = model.wheel_ticks_for_curb(
@@ -1040,7 +1094,7 @@ class SequenceEditor(QWidget):
             )
         except ValueError as e:
             QMessageBox.warning(self, title, f"Pose unreachable; not sent.\n\n{e}")
-            return
+            return None
         if not sol.within_limits:
             QMessageBox.warning(
                 self,
@@ -1048,7 +1102,7 @@ class SequenceEditor(QWidget):
                 "Pose is outside the soft limits; not sent.\n\n"
                 + "\n".join(sol.warnings),
             )
-            return
+            return None
         if sol.warnings:
             reply = QMessageBox.question(
                 self,
@@ -1057,42 +1111,139 @@ class SequenceEditor(QWidget):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
-                return
+                return None
 
-        showing_curb_pose = len(self._keyframes) == 1 and self._keyframes[
-            0
-        ].label.startswith(CURB_HEIGHT_LABEL_PREFIX)
-        if self._keyframes and not showing_curb_pose:
-            reply = QMessageBox.question(
-                self,
-                title,
-                "Replace the current sequence with the curb-height pose?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-
-        kf = Keyframe.from_dict(
-            {
-                "label": f"{CURB_HEIGHT_LABEL_PREFIX} {height_in:g} in",
-                "targets": sol.keyframe_targets(include_carriage=False),
-                "duration_ms": CURB_HEIGHT_MOVE_DURATION_MS,
-            }
+        return _absolute_keyframe(
+            f"{CURB_HEIGHT_LABEL_PREFIX} {height_in:.2f} in",
+            sol.keyframe_targets(include_carriage=False),
         )
+
+    def _confirm_replace_sequence(self, title: str) -> bool:
+        """Ask before replacing a sequence the curb-height tools did not make."""
+        if all(_is_generated(kf) for kf in self._keyframes):
+            return True
+        reply = QMessageBox.question(
+            self,
+            title,
+            "Replace the current sequence with the curb-height pose?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _run_single_keyframe(self, kf: Keyframe):
+        """Show kf as the whole sequence, upload it and step into it once ACKed."""
         self._keyframes = [kf]
         self._current_file = None
         self._file_label.setText(f"{kf.label} (unsaved)")
         self._populate_table()
-
         self._on_send_to_robot()
         self._start_after_upload = True
-        rc, fc, ml, mr = kf.targets[:4]
-        self._set_status(
-            f"Uploading {kf.label}: RC {rc:.1f}, FC {fc:.1f}, "
-            f"ML {ml:.1f}, MR {mr:.1f}…"
+
+    # ------------------------------------------------------------------ #
+    #  Curb traverse setup                                                 #
+    # ------------------------------------------------------------------ #
+
+    def _on_curb_traverse(self):
+        """Calibration position, measure curb, FC to 90, then the curb pose."""
+        title = "Curb Traverse"
+        if self._traverse_phase is not None:
+            self._on_exit_sequence()  # the button cancels while running
+            return
+        if self._busy(title):
+            return
+        if not self._serial_handler.is_connected:
+            QMessageBox.warning(self, title, "Connect to the robot first.")
+            return
+        monitor = self._curb_monitor
+        if monitor is None or monitor.line_fits_stream is None:
+            error = monitor.load_error if monitor is not None else "no LUCI monitor"
+            QMessageBox.critical(
+                self, title, f"Could not load line_fits_stream.py:\n{error}"
+            )
+            return
+        if not monitor.ip:
+            QMessageBox.warning(self, title, "Set the LUCI sensor IP in the top bar.")
+            return
+        if not self._confirm_replace_sequence(title):
+            return
+
+        self._traverse_height_in = None
+        self._traverse_phase = "calibration"
+        self._run_traverse_step(
+            _absolute_keyframe(CALIBRATION_POSE_LABEL, CALIBRATION_POSE_TARGETS)
         )
 
+    def _run_traverse_step(self, kf: Keyframe):
+        self._traverse_step_started = False
+        self._run_single_keyframe(kf)
+        self._traverse_timer.start(CURB_TRAVERSE_STEP_TIMEOUT_MS)
+        self._update_button_states()
+
+    def _on_traverse_step_done(self):
+        self._traverse_timer.stop()
+        if self._traverse_phase == "calibration":
+            self._traverse_phase = "measuring"
+            self._set_status("Measuring curb height with LUCI…", color=THEME.yellow)
+            threading.Thread(
+                target=self._measure_curb_height,
+                args=(self._curb_monitor.ip,),
+                daemon=True,
+            ).start()
+        elif self._traverse_phase == "fc":
+            # Not "fc" while a dialog may be open, so a later status cannot
+            # finish this step twice
+            self._traverse_phase = "solving"
+            kf = self._solve_curb_pose(self._traverse_height_in, "Curb Traverse")
+            if self._traverse_phase != "solving":
+                return  # canceled while the dialog was open
+            if kf is None:
+                self._abort_traverse("curb pose not sent")
+                return
+            self._traverse_phase = "pose"
+            self._run_traverse_step(kf)
+        elif self._traverse_phase == "pose":
+            self._traverse_phase = None
+            self._set_status(
+                f"Curb traverse setup done: {self._traverse_height_in:.2f} in curb",
+                color=THEME.green,
+            )
+        self._update_button_states()
+
+    def _measure_curb_height(self, ip: str):
+        # Runs on a worker thread; the result is handled on the GUI thread
+        try:
+            result = self._curb_monitor.line_fits_stream.get_curb_height(ip)
+        except Exception as e:
+            result = e
+        self._curb_height_measured.emit(result)
+
+    @pyqtSlot(object)
+    def _on_traverse_height_measured(self, result):
+        if self._traverse_phase != "measuring":
+            return  # canceled while measuring
+        if isinstance(result, Exception):
+            self._abort_traverse(f"Curb height could not be determined: {result}")
+            return
+        self._traverse_height_in = result
+        self._set_status(f"Curb height {result:.2f} in — moving {CURB_FC_LABEL}…")
+        self._traverse_phase = "fc"
+        self._run_traverse_step(_absolute_keyframe(CURB_FC_LABEL, [None, CURB_FC_TICK]))
+
+    def _abort_traverse(self, reason: str):
+        """Stop the traverse where it is; the last pose stays held."""
+        if self._traverse_phase is None:
+            return
+        self._traverse_phase = None
+        self._traverse_timer.stop()
+        self._start_after_upload = False
+        self._set_status(f"Curb traverse aborted: {reason}", color=THEME.red)
+        self._update_button_states()
+        QMessageBox.warning(self, "Curb Traverse", f"Curb traverse aborted:\n{reason}")
+
     def _on_exit_sequence(self):
+        canceled_traverse = self._traverse_phase is not None
+        self._traverse_phase = None
+        self._traverse_timer.stop()
         self._serial_handler.enter_sequence_mode(False)
         self._uploaded = False
         self._start_after_upload = False
@@ -1101,7 +1252,11 @@ class SequenceEditor(QWidget):
         self._robot_total = 0
         self._robot_state = 0
         self._highlight_active_step()
-        self._set_status("Exited sequence mode")
+        self._set_status(
+            "Curb traverse canceled; exited sequence mode"
+            if canceled_traverse
+            else "Exited sequence mode"
+        )
         self._update_button_states()
 
     # ------------------------------------------------------------------ #
@@ -1284,6 +1439,12 @@ class SequenceEditor(QWidget):
             )
         self._update_button_states()
 
+        if self._traverse_phase in ("calibration", "fc", "pose"):
+            if state != 0:
+                self._traverse_step_started = True
+            elif self._traverse_step_started:
+                self._on_traverse_step_done()
+
     def _push_seq_targets(self):
         targets = {}
         step = self._robot_step
@@ -1303,6 +1464,7 @@ class SequenceEditor(QWidget):
             self._upload_pending = []
             self._start_after_upload = False
             self._update_button_states()
+            self._abort_traverse("no upload ACK from the robot")
 
     # ------------------------------------------------------------------ #
     #  Button state management                                             #
@@ -1320,7 +1482,13 @@ class SequenceEditor(QWidget):
         self._btn_remove.setEnabled(has_kf)
         self._btn_insert.setEnabled(has_kf and self._table.currentRow() >= 0)
         self._btn_capture.setEnabled(has_kf)
-        self._btn_curb_height.setEnabled(not uploading and self._robot_state == 0)
+        traversing = self._traverse_phase is not None
+        idle = not uploading and self._robot_state == 0 and not traversing
+        self._btn_curb_height.setEnabled(idle)
+        self._btn_curb_traverse.setText(
+            "Cancel Curb Traverse" if traversing else "Measure Curb && Go"
+        )
+        self._btn_curb_traverse.setEnabled(traversing or idle)
 
         can_step = seq_active and self._robot_state == 0
         self._btn_step_fwd.setEnabled(

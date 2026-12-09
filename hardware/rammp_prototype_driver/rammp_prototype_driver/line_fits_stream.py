@@ -126,6 +126,7 @@ def get_curb_height(
     num_samples=CURB_HEIGHT_SAMPLES,
     timeout_s=CURB_HEIGHT_TIMEOUT_S,
     port=SENSOR_PORT,
+    on_sample=None,
 ):
     """Curb height [inch] from the collision line-fit stream.
 
@@ -133,6 +134,9 @@ def get_curb_height(
     prints them), drops outliers, averages the rest and subtracts
     CURB_HEIGHT_OFFSET_IN.  Raises CurbHeightError if num_samples readings do
     not arrive within timeout_s or too few survive the outlier check.
+
+    on_sample, if given, is called with each raw max height [inch] as it
+    arrives, on the calling thread.
     """
     try:
         import grpc
@@ -154,6 +158,8 @@ def get_curb_height(
                     max_h_m = fit.get(1, float("nan"))
                     if math.isfinite(max_h_m):
                         samples.append(max_h_m * INCHES_PER_METRE)
+                        if on_sample is not None:
+                            on_sample(samples[-1])
                 if len(samples) >= num_samples:
                     break
         except grpc.RpcError as e:

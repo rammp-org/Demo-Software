@@ -2,7 +2,7 @@
 Curb climb tab: simulates the ascend in MEBot_control_node's curb traverse.
 
 1. Measure Curb & Go   the Sequences tab's curb traverse setup
-2. Approach            drive forward with the chair's own joystick (forward
+2. Approach            drive forward with the GUI's D-pad or gamepad (forward
                        capped, left/right off, front-caster hubs spinning)
                        until the FC load cell detects the curb, then wait the
                        stop delay
@@ -183,7 +183,7 @@ class CurbClimbTab(QWidget):
         climb_box = QGroupBox("2. Approach the curb, 3. Climb")
         climb_layout = QVBoxLayout(climb_box)
         steps = QLabel(
-            "Drive forward with the chair's own joystick (forward capped at "
+            "Drive forward with the GUI's D-pad or gamepad (forward capped at "
             f"{CURB_APPROACH_MAX_FB}, left/right off, front-caster hubs at "
             f"{CURB_APPROACH_HUB_VEL} turns/s). When the FC load cell detects "
             "the curb and the stop delay has passed, the hubs stop, joystick "
@@ -424,8 +424,9 @@ class CurbClimbTab(QWidget):
             QMessageBox.warning(
                 self,
                 title,
-                "Connect LUCI in the drive panel first: the climb stops the "
-                "chair and drives the sequence through LUCI.",
+                "Connect LUCI in the drive panel first: you drive to the curb "
+                "with the GUI's D-pad or gamepad, and the climb drives through "
+                "LUCI.",
             )
             return
         if self._data_store.current_state == ROBOT_STATE_ESTOP:
@@ -452,12 +453,11 @@ class CurbClimbTab(QWidget):
             return
 
         self._phase = "approach"
-        self._luci.start_physical_joystick()
         self._luci.set_curb_approach(True)
         self._set_hub_velocity(CURB_APPROACH_HUB_VEL)
         self._indicator.rezero()
         self._set_climb_status(
-            "Approach: drive forward with the chair's joystick until the front "
+            "Approach: drive forward with the D-pad or gamepad until the front "
             "caster hits the curb…",
             THEME.yellow,
         )
@@ -544,7 +544,6 @@ class CurbClimbTab(QWidget):
         self._stop_timer.stop()
         self._luci.set_user_input_blocked(False)
         self._luci.set_curb_approach(False)
-        self._luci.stop_physical_joystick()
         self._luci.stop()
         if self._hubs_spinning and send_serial:
             self._set_hub_velocity(0.0)

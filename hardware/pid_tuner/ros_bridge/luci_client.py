@@ -25,11 +25,6 @@ JOYSTICK_TOPIC = "luci/remote_joystick"
 JOYSTICK_MSG_TYPE = "luci_messages/msg/LuciJoystick"
 SET_AUTO_SERVICE = "/luci/set_auto_remote_input"
 REMOVE_AUTO_SERVICE = "/luci/remove_auto_remote_input"
-# Physical joystick passthrough, as MEBot_control_node does it: in shared mode
-# the chair's own joystick is read here and republished on the remote topic
-SET_SHARED_SERVICE = "/luci/set_shared_remote_input"
-REMOVE_SHARED_SERVICE = "/luci/remove_shared_remote_input"
-USER_JOYSTICK_TOPIC = "/luci/joystick_position"
 
 # Curb approach: same cap as MEBot_control_node._send_joystick while
 # cap_user_speed is set (forward_back = min(user_fb, 15), left_right = 0)
@@ -89,10 +84,6 @@ class LuciClient(QObject):
         self._carriage_return_direction = 0
         self._curb_approach = False
         self._curb_hold = False
-        self._physical = False
-        self._physical_topic = None
-        self._physical_fb = 0
-        self._physical_lr = 0
         self._user_input_blocked = False
 
     def set_sequence_drive(self, forward_back: int, left_right: int) -> None:
@@ -105,55 +96,8 @@ class LuciClient(QObject):
         return self._user_input_blocked
 
     def set_user_input_blocked(self, blocked: bool) -> None:
-        """Ignore the D-pad, gamepad and physical joystick; only the sequence drives."""
+        """Ignore the D-pad and gamepad; only the sequence drives."""
         self._user_input_blocked = bool(blocked)
-
-    @property
-    def physical_joystick(self) -> bool:
-        return self._physical
-
-    def start_physical_joystick(self) -> None:
-        """Drive from the chair's own joystick, still through the limits here."""
-        if self._physical or not self._connected:
-            return
-        self._physical = True
-        self._physical_fb = self._physical_lr = 0
-        self._call_service(REMOVE_AUTO_SERVICE)
-        self._call_service(SET_SHARED_SERVICE)
-        self._physical_topic = roslibpy.Topic(
-            self._ros, USER_JOYSTICK_TOPIC, JOYSTICK_MSG_TYPE
-        )
-        self._physical_topic.subscribe(self._on_physical_joystick)
-
-    def stop_physical_joystick(self) -> None:
-        """Back to GUI-only driving (auto remote input), as after connecting."""
-        if not self._physical:
-            return
-        self._physical = False
-        self._physical_fb = self._physical_lr = 0
-        if self._physical_topic is not None:
-            try:
-                self._physical_topic.unsubscribe()
-            except Exception:
-                pass
-            self._physical_topic = None
-        self._call_service(REMOVE_SHARED_SERVICE)
-        self._call_service(SET_AUTO_SERVICE)
-
-    def _on_physical_joystick(self, msg) -> None:
-        # roslibpy thread; plain int assignments are read by the heartbeat
-        self._physical_fb = int(msg.get("forward_back", 0))
-        self._physical_lr = int(msg.get("left_right", 0))
-
-    def _call_service(self, name: str) -> None:
-        if not self._ros or not self._ros.is_connected:
-            return
-        svc = roslibpy.Service(self._ros, name, "std_srvs/srv/Empty")
-        svc.call(
-            roslibpy.ServiceRequest(),
-            callback=lambda _: None,
-            errback=self._on_service_error,
-        )
 
     @property
     def curb_approach(self) -> bool:
@@ -288,8 +232,6 @@ class LuciClient(QObject):
         try:
             if self._user_input_blocked:
                 fb, lr = self._seq_fb, self._seq_lr
-            elif self._physical:
-                fb, lr = self._physical_fb, self._physical_lr
             elif self._gamepad_fb != 0 or self._gamepad_lr != 0:
                 fb = self._gamepad_fb
                 lr = self._gamepad_lr
@@ -326,15 +268,6 @@ class LuciClient(QObject):
         self._gamepad_fb = 0
         self._gamepad_lr = 0
         self.stop()
-        if self._physical:
-            self._physical = False
-            if self._physical_topic is not None:
-                try:
-                    self._physical_topic.unsubscribe()
-                except Exception:
-                    pass
-                self._physical_topic = None
-            self._call_service(REMOVE_SHARED_SERVICE)
         if self._auto_input_enabled:
             self._disable_auto_input()
         if self._topic:

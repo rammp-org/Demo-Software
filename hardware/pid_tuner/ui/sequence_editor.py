@@ -1161,9 +1161,6 @@ class SequenceEditor(QWidget):
                 self, title, f"Could not load line_fits_stream.py:\n{error}"
             )
             return
-        if not monitor.ip:
-            QMessageBox.warning(self, title, "Set the LUCI sensor IP in the top bar.")
-            return
         if not self._confirm_replace_sequence(title):
             return
 

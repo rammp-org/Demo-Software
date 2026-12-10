@@ -43,16 +43,10 @@ COLLISION_RPC = "/sensors.Sensors/CollisionLineFitsStream"
 DROPOFF_RPC = "/sensors.Sensors/DropoffLineFitsStream"
 INCHES_PER_METRE = 39.3701
 
-CURB_HEIGHT_SAMPLES = 10
-CURB_HEIGHT_TIMEOUT_S = 3.0
+CURB_HEIGHT_SAMPLES = 20
+CURB_HEIGHT_TIMEOUT_S = 6.0
 # Subtracted from the averaged max height before it is returned
 CURB_HEIGHT_OFFSET_IN = 1.75
-# Outliers: further than OUTLIER_MADS scaled MADs from the median, or, when
-# the MAD is 0, further than OUTLIER_MIN_BAND_IN from it
-OUTLIER_MADS = 3.0
-MAD_TO_SIGMA = 1.4826
-OUTLIER_MIN_BAND_IN = 0.25
-MIN_SAMPLES_AFTER_OUTLIERS = 5
 
 
 class CurbHeightError(RuntimeError):
@@ -113,14 +107,6 @@ def _decode_line_fits(data):
 # ---------------------------------------------------------------------------
 
 
-def _reject_outliers(samples):
-    """Drop samples far from the median, using the median absolute deviation."""
-    median = statistics.median(samples)
-    mad = statistics.median(abs(s - median) for s in samples)
-    band = OUTLIER_MADS * MAD_TO_SIGMA * mad if mad > 0 else OUTLIER_MIN_BAND_IN
-    return [s for s in samples if abs(s - median) <= band]
-
-
 def get_curb_height(
     ip,
     num_samples=CURB_HEIGHT_SAMPLES,
@@ -130,10 +116,9 @@ def get_curb_height(
 ):
     """Curb height [inch] from the collision line-fit stream.
 
-    Takes the first num_samples max heights (one per line fit, as --raw
-    prints them), drops outliers, averages the rest and subtracts
-    CURB_HEIGHT_OFFSET_IN.  Raises CurbHeightError if num_samples readings do
-    not arrive within timeout_s or too few survive the outlier check.
+    Averages the first num_samples max heights (one per line fit, as --raw
+    prints them) and subtracts CURB_HEIGHT_OFFSET_IN.  Raises CurbHeightError
+    if num_samples readings do not arrive within timeout_s.
 
     on_sample, if given, is called with each raw max height [inch] as it
     arrives, on the calling thread.
@@ -182,14 +167,7 @@ def get_curb_height(
             f"stream from {ip}:{port} ended after {len(samples)} of "
             f"{num_samples} readings"
         )
-    samples = samples[:num_samples]
-    kept = _reject_outliers(samples)
-    if len(kept) < MIN_SAMPLES_AFTER_OUTLIERS:
-        raise CurbHeightError(
-            f"readings too inconsistent: {len(kept)} of {num_samples} left "
-            f"after removing outliers ({', '.join(f'{s:.2f}' for s in samples)} in)"
-        )
-    return statistics.mean(kept) - CURB_HEIGHT_OFFSET_IN
+    return statistics.mean(samples[:num_samples]) - CURB_HEIGHT_OFFSET_IN
 
 
 # ---------------------------------------------------------------------------

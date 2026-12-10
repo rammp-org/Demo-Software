@@ -6,7 +6,7 @@ line_fits_stream.py over and over in a background thread.
 LuciCurbHeightDisplay shows, in the top bar:
 
     actual      the latest raw LUCI max height, as each reading arrives
-    filtered    the average of 10 readings with outliers removed
+    filtered    the average of the first 20 readings
     offset      filtered minus the driver's offset, the height
                 MEBot_control_node solves the curb pose for
 
@@ -16,15 +16,16 @@ or "No curb detected".  Nothing is sent to the robot.
 import threading
 import time
 
-from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel, QLineEdit
+from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
 from ..utils.driver_modules import load_driver_module
 from .theme import THEME
-from .scaling import SIZES, scaled
+from .scaling import SIZES
 
-DEFAULT_CHAIR_IP = "10.2.10.3"  # LUCI sensor server, same default as the driver
-POLL_TIMEOUT_S = 1.5  # per measurement; no curb in view times out here
+# LUCI sensor server (gRPC port 50051), same default as the driver
+DEFAULT_CHAIR_IP = "10.2.10.3"
+POLL_TIMEOUT_S = 3.0  # per measurement; no curb in view times out here
 POLL_INTERVAL_S = 0.2
 ACTUAL_STALE_S = 1.0  # show "--" once no raw reading has arrived for this long
 
@@ -54,9 +55,6 @@ class LuciCurbHeightMonitor(QObject):
     def ip(self) -> str:
         return self._ip
 
-    def set_ip(self, ip: str):
-        self._ip = ip.strip()
-
     def start(self):
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, daemon=True)
@@ -71,14 +69,9 @@ class LuciCurbHeightMonitor(QObject):
                 self.updated.emit(self.load_error)
                 self._stop.wait(5.0)
                 continue
-            ip = self._ip
-            if not ip:
-                self.updated.emit(ValueError("no LUCI sensor IP set"))
-                self._stop.wait(1.0)
-                continue
             try:
                 result = self.line_fits_stream.get_curb_height(
-                    ip, timeout_s=POLL_TIMEOUT_S, on_sample=self.raw_sample.emit
+                    self._ip, timeout_s=POLL_TIMEOUT_S, on_sample=self.raw_sample.emit
                 )
             except Exception as e:
                 result = e
@@ -88,7 +81,7 @@ class LuciCurbHeightMonitor(QObject):
 
 
 class LuciCurbHeightDisplay(QWidget):
-    """Top-bar readout: sensor IP and the actual, filtered and offset heights."""
+    """Top-bar readout: the actual, filtered and offset curb heights."""
 
     def __init__(self, monitor: LuciCurbHeightMonitor, parent=None):
         super().__init__(parent)
@@ -98,15 +91,9 @@ class LuciCurbHeightDisplay(QWidget):
         layout.setContentsMargins(5, 2, 5, 2)
         layout.setSpacing(6)
 
-        layout.addWidget(QLabel("LUCI:"))
-
-        self._ip_edit = QLineEdit(monitor.ip)
-        self._ip_edit.setFixedWidth(scaled(95))
-        self._ip_edit.setToolTip("LUCI sensor server IP (gRPC port 50051)")
-        self._ip_edit.editingFinished.connect(
-            lambda: self._monitor.set_ip(self._ip_edit.text())
-        )
-        layout.addWidget(self._ip_edit)
+        luci_label = QLabel("LUCI:")
+        luci_label.setToolTip(f"LUCI sensor server {monitor.ip}:50051")
+        layout.addWidget(luci_label)
 
         self._actual_label = QLabel()
         self._actual_label.setToolTip(
@@ -147,7 +134,8 @@ class LuciCurbHeightDisplay(QWidget):
             self._show(
                 f"| filtered {result + offset_in:.2f} in | offset {result:.2f} in",
                 THEME.green,
-                "Filtered: average of 10 readings with outliers removed.  "
+                f"Filtered: average of the first "
+                f"{self._monitor.line_fits_stream.CURB_HEIGHT_SAMPLES} readings.  "
                 f"Offset: filtered minus {offset_in:g} in, the height the curb "
                 "pose is solved for.",
             )

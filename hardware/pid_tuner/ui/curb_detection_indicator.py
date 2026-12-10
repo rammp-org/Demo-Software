@@ -9,13 +9,13 @@ Mirrors the ascend check in MEBot_control_node.curb_traverse_action_callback
 
 A curb is shown as detected while the FC load cell has moved at least
 CURB_DETECT_FC_LOAD_DELTA from a baseline.  The baseline is the first reading
-after connecting, or the reading when "Re-zero" is pressed.  This widget sends
-nothing to the robot; it only emits detection_changed.
+after connecting, or the reading when curb approach starts (rezero()).  This
+widget sends nothing to the robot; it only emits detection_changed.
 """
 
 from typing import Optional
 
-from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel, QPushButton
+from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel
 from PyQt6.QtCore import pyqtSignal, pyqtSlot
 
 from .state_indicator import StateIndicatorDot
@@ -53,13 +53,6 @@ class CurbDetectionIndicator(QWidget):
             f"color: {THEME.subtext0}; font-size: {SIZES['font_small']}pt;"
         )
         layout.addWidget(self._detail)
-
-        self._btn_rezero = QPushButton("Re-zero")
-        self._btn_rezero.setToolTip(
-            "Use the current FC load cell reading as the baseline (display only)"
-        )
-        self._btn_rezero.clicked.connect(self.rezero)
-        layout.addWidget(self._btn_rezero)
 
         self._data_store.strain_gauge_updated.connect(self._update_display)
         self._show_no_data()

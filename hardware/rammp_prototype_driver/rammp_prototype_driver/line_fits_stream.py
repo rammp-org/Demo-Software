@@ -116,9 +116,25 @@ def get_curb_height(
 ):
     """Curb height [inch] from the collision line-fit stream.
 
-    Averages the first num_samples max heights (one per line fit, as --raw
-    prints them) and subtracts CURB_HEIGHT_OFFSET_IN.  Raises CurbHeightError
-    if num_samples readings do not arrive within timeout_s.
+    Averages the first num_samples max heights (see collect_max_heights) and
+    subtracts CURB_HEIGHT_OFFSET_IN.  Raises CurbHeightError if num_samples
+    readings do not arrive within timeout_s.
+    """
+    samples = collect_max_heights(ip, num_samples, timeout_s, port, on_sample)
+    return statistics.mean(samples) - CURB_HEIGHT_OFFSET_IN
+
+
+def collect_max_heights(
+    ip,
+    num_samples=CURB_HEIGHT_SAMPLES,
+    timeout_s=CURB_HEIGHT_TIMEOUT_S,
+    port=SENSOR_PORT,
+    on_sample=None,
+):
+    """The first num_samples raw max heights [inch] from the collision stream.
+
+    One per line fit, as --raw prints them, with no offset.  Raises
+    CurbHeightError if num_samples readings do not arrive within timeout_s.
 
     on_sample, if given, is called with each raw max height [inch] as it
     arrives, on the calling thread.
@@ -167,7 +183,7 @@ def get_curb_height(
             f"stream from {ip}:{port} ended after {len(samples)} of "
             f"{num_samples} readings"
         )
-    return statistics.mean(samples[:num_samples]) - CURB_HEIGHT_OFFSET_IN
+    return samples[:num_samples]
 
 
 # ---------------------------------------------------------------------------

@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
+from collections import deque
 from typing import List, Optional
 
 from PyQt6.QtWidgets import (
@@ -37,6 +39,7 @@ from ..data.data_store import DataStore
 from ..data.joint_config import get_fc_motor_sequence_names
 from ..serial_driver.serial_handler import SerialHandler
 from ..serial_driver.keyframe import Keyframe, NUM_MOTORS
+from ..utils.curb_filters import CurbFilterSettings, CurbMeasurement, measure
 from ..utils.driver_modules import DRIVER_PACKAGE_DIR, load_driver_module
 from .luci_curb_height_display import LuciCurbHeightMonitor
 from .theme import THEME, JOINT_COLORS
@@ -101,6 +104,17 @@ CURB_TRAVERSE_STEP_TIMEOUT_MS = 20000
 # duration plus the firmware's 5 s settle timeout
 SEQUENCE_RUN_TIMEOUT_MS = 120000
 ROBOT_STATE_ESTOP = 3
+
+# Curb traverse with filter settings (Curb Climb tab): before measuring, wait
+# for the joints to reach the calibration position and stop moving (the
+# Teensy reports a step done up to 50 ticks short), then SETTLE_DELAY_MS more.
+# Joint order as CALIBRATION_POSE_TARGETS; carriage ticks are ~10x finer.
+SETTLE_TARGET_TOL_TICKS = (10.0, 10.0, 10.0, 10.0, 100.0, 100.0)
+SETTLE_STEADY_TICKS = (2.0, 2.0, 2.0, 2.0, 20.0, 20.0)
+SETTLE_STEADY_WINDOW_S = 0.3
+SETTLE_POLL_MS = 50
+SETTLE_TIMEOUT_S = 5.0  # measure anyway after this, noting it in the status
+SETTLE_DELAY_MS = 500
 
 
 def _absolute_keyframe(label: str, targets: list) -> Keyframe:
@@ -181,6 +195,19 @@ class SequenceEditor(QWidget):
             )
         )
         self._curb_height_measured.connect(self._on_traverse_height_measured)
+        # Filter settings for this traverse (None: the driver's defaults and
+        # no settle wait), and the measurement they produced
+        self._pending_traverse_settings: Optional[CurbFilterSettings] = None
+        self._traverse_settings: Optional[CurbFilterSettings] = None
+        self._traverse_measurement: Optional[CurbMeasurement] = None
+        self._settle_history: deque = deque()
+        self._settle_start = 0.0
+        self._settle_note = ""
+        self._settle_timer = QTimer(self)
+        self._settle_timer.timeout.connect(self._check_settled)
+        self._settle_delay_timer = QTimer(self)
+        self._settle_delay_timer.setSingleShot(True)
+        self._settle_delay_timer.timeout.connect(self._start_measuring)
 
         # run_keyframes(): label of the running sequence, None when idle
         self._run_label: Optional[str] = None
@@ -1179,10 +1206,18 @@ class SequenceEditor(QWidget):
     #  Curb traverse setup                                                 #
     # ------------------------------------------------------------------ #
 
-    def start_curb_traverse(self) -> bool:
-        """Start the curb traverse setup; False if it did not start."""
+    def start_curb_traverse(
+        self, settings: Optional[CurbFilterSettings] = None
+    ) -> bool:
+        """Start the curb traverse setup; False if it did not start.
+
+        With settings, the chair settles before measuring and the readings
+        are filtered as they say; without, the driver's get_curb_height().
+        """
         if self._traverse_phase is None:
+            self._pending_traverse_settings = settings
             self._on_curb_traverse()
+            self._pending_traverse_settings = None
         return self._traverse_phase is not None
 
     def _on_curb_traverse(self):
@@ -1207,6 +1242,9 @@ class SequenceEditor(QWidget):
             return
 
         self._traverse_height_in = None
+        self._traverse_settings = self._pending_traverse_settings
+        self._traverse_measurement = None
+        self._settle_note = ""
         self._traverse_phase = "calibration"
         self._run_traverse_step(
             _absolute_keyframe(CALIBRATION_POSE_LABEL, CALIBRATION_POSE_TARGETS)
@@ -1221,13 +1259,11 @@ class SequenceEditor(QWidget):
     def _on_traverse_step_done(self):
         self._traverse_timer.stop()
         if self._traverse_phase == "calibration":
-            self._traverse_phase = "measuring"
-            self._set_status("Measuring curb height with LUCI…", color=THEME.yellow)
-            threading.Thread(
-                target=self._measure_curb_height,
-                args=(self._curb_monitor.ip,),
-                daemon=True,
-            ).start()
+            if self._traverse_settings is None:
+                self._traverse_phase = "measuring"
+                self._start_measuring()
+            else:
+                self._start_settling()
         elif self._traverse_phase == "fc":
             # Not "fc" while a dialog may be open, so a later status cannot
             # finish this step twice
@@ -1242,17 +1278,98 @@ class SequenceEditor(QWidget):
             self._run_traverse_step(kf)
         elif self._traverse_phase == "pose":
             self._traverse_phase = None
+            summary = (
+                self._traverse_measurement.summary()
+                if self._traverse_measurement is not None
+                else f"{self._traverse_height_in:.2f} in"
+            )
             self._set_status(
-                f"Curb traverse setup done: {self._traverse_height_in:.2f} in curb",
+                f"Curb traverse setup done: {summary}{self._settle_note}",
                 color=THEME.green,
             )
-            self.curb_traverse_finished.emit(True, f"{self._traverse_height_in:.2f} in")
+            self.curb_traverse_finished.emit(True, summary + self._settle_note)
         self._update_button_states()
 
-    def _measure_curb_height(self, ip: str):
+    def _start_settling(self):
+        self._traverse_phase = "settling"
+        self._settle_history.clear()
+        self._settle_start = time.monotonic()
+        self._settle_note = ""
+        self._set_status("Waiting for the chair to settle…", color=THEME.yellow)
+        self._settle_timer.start(SETTLE_POLL_MS)
+
+    def _check_settled(self):
+        if self._traverse_phase != "settling":
+            self._settle_timer.stop()
+            return
+        now = time.monotonic()
+        positions = []
+        for i in range(len(CALIBRATION_POSE_TARGETS)):
+            joint = self._data_store.get_joint(i + 1)
+            positions.append(joint.current_position if joint else float("nan"))
+        self._settle_history.append((now, positions))
+        while self._settle_history[0][0] < now - SETTLE_STEADY_WINDOW_S:
+            self._settle_history.popleft()
+
+        at_target = all(
+            abs(pos - target) <= tol
+            for pos, target, tol in zip(
+                positions, CALIBRATION_POSE_TARGETS, SETTLE_TARGET_TOL_TICKS
+            )
+        )
+        window_full = now - self._settle_start >= SETTLE_STEADY_WINDOW_S
+        steady = window_full and all(
+            max(p[i] for _, p in self._settle_history)
+            - min(p[i] for _, p in self._settle_history)
+            <= SETTLE_STEADY_TICKS[i]
+            for i in range(len(positions))
+        )
+        timed_out = now - self._settle_start >= SETTLE_TIMEOUT_S
+        if not (at_target and steady) and not timed_out:
+            return
+        self._settle_timer.stop()
+        if not (at_target and steady):
+            self._settle_note = (
+                f" (chair not fully settled after {SETTLE_TIMEOUT_S:g} s)"
+            )
+        self._set_status(
+            f"Settled{self._settle_note} — measuring in {SETTLE_DELAY_MS / 1000:g} s…",
+            color=THEME.yellow,
+        )
+        self._settle_delay_timer.start(SETTLE_DELAY_MS)
+
+    def _start_measuring(self):
+        if self._traverse_phase not in ("settling", "measuring"):
+            return  # canceled during the settle delay
+        self._traverse_phase = "measuring"
+        self._set_status("Measuring curb height with LUCI…", color=THEME.yellow)
+        threading.Thread(
+            target=self._measure_curb_height,
+            args=(self._curb_monitor.ip, self._traverse_settings),
+            daemon=True,
+        ).start()
+
+    def _stop_traverse_timers(self):
+        self._traverse_timer.stop()
+        self._settle_timer.stop()
+        self._settle_delay_timer.stop()
+
+    def _measure_curb_height(self, ip: str, settings: Optional[CurbFilterSettings]):
         # Runs on a worker thread; the result is handled on the GUI thread
+        lfs = self._curb_monitor.line_fits_stream
         try:
-            result = self._curb_monitor.line_fits_stream.get_curb_height(ip)
+            if settings is None:
+                result = lfs.get_curb_height(ip)
+            else:
+                samples = lfs.collect_max_heights(
+                    ip, settings.num_samples, timeout_s=settings.timeout_s
+                )
+                result = measure(samples, settings)
+                if not result.spread_ok:
+                    result = lfs.CurbHeightError(
+                        f"readings vary by {result.spread_in:.2f} in, more than "
+                        f"the {settings.max_spread_in:g} in limit"
+                    )
         except Exception as e:
             result = e
         self._curb_height_measured.emit(result)
@@ -1264,6 +1381,9 @@ class SequenceEditor(QWidget):
         if isinstance(result, Exception):
             self._abort_traverse(f"Curb height could not be determined: {result}")
             return
+        if isinstance(result, CurbMeasurement):
+            self._traverse_measurement = result
+            result = result.height_in
         self._traverse_height_in = result
         self._set_status(f"Curb height {result:.2f} in — moving {CURB_FC_LABEL}…")
         self._traverse_phase = "fc"
@@ -1274,7 +1394,7 @@ class SequenceEditor(QWidget):
         if self._traverse_phase is None:
             return
         self._traverse_phase = None
-        self._traverse_timer.stop()
+        self._stop_traverse_timers()
         self._start_after_upload = False
         self._set_status(f"Curb traverse aborted: {reason}", color=THEME.red)
         self._update_button_states()
@@ -1336,7 +1456,7 @@ class SequenceEditor(QWidget):
         self._update_button_states()
         if self._traverse_phase is not None:
             self._traverse_phase = None
-            self._traverse_timer.stop()
+            self._stop_traverse_timers()
             self._set_status("Curb traverse stopped: ESTOP", color=THEME.red)
             self._update_button_states()
             self.curb_traverse_finished.emit(False, "ESTOP")
@@ -1349,7 +1469,7 @@ class SequenceEditor(QWidget):
     def _on_exit_sequence(self):
         canceled_traverse = self._traverse_phase is not None
         self._traverse_phase = None
-        self._traverse_timer.stop()
+        self._stop_traverse_timers()
         self._auto_run_after_upload = False
         if canceled_traverse:
             self.curb_traverse_finished.emit(False, "canceled")

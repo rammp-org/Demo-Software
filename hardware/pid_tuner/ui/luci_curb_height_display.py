@@ -11,14 +11,19 @@ LuciCurbHeightDisplay shows, in the top bar:
                 MEBot_control_node solves the curb pose for
 
 or "No curb detected".  Nothing is sent to the robot.
+
+Given CurbFilterSettings, the monitor instead collects that many raw samples
+and filters them itself (Curb Climb tab).
 """
 
 import threading
 import time
+from typing import Optional
 
 from PyQt6.QtWidgets import QWidget, QHBoxLayout, QLabel
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal, pyqtSlot
 
+from ..utils.curb_filters import CurbFilterSettings, measure
 from ..utils.driver_modules import load_driver_module
 from .theme import THEME
 from .scaling import SIZES
@@ -33,14 +38,21 @@ ACTUAL_STALE_S = 1.0  # show "--" once no raw reading has arrived for this long
 class LuciCurbHeightMonitor(QObject):
     """Polls get_curb_height() in a background thread."""
 
-    # float: offset curb height [inch]; Exception: why there is no height
+    # float: offset curb height [inch] (CurbMeasurement when settings are
+    # given); Exception: why there is no height
     updated = pyqtSignal(object)
     # each raw max height [inch] as it arrives
     raw_sample = pyqtSignal(float)
 
-    def __init__(self, ip: str = DEFAULT_CHAIR_IP, parent=None):
+    def __init__(
+        self,
+        ip: str = DEFAULT_CHAIR_IP,
+        settings: Optional[CurbFilterSettings] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self._ip = ip
+        self._settings = settings
         self._stop = threading.Event()
         self._thread = None
         # Load on the GUI thread, before the poll thread starts
@@ -54,6 +66,10 @@ class LuciCurbHeightMonitor(QObject):
     @property
     def ip(self) -> str:
         return self._ip
+
+    def set_settings(self, settings: CurbFilterSettings):
+        """Used from the next measurement on (settings are immutable)."""
+        self._settings = settings
 
     def start(self):
         if self._thread is None:
@@ -69,10 +85,22 @@ class LuciCurbHeightMonitor(QObject):
                 self.updated.emit(self.load_error)
                 self._stop.wait(5.0)
                 continue
+            settings = self._settings
             try:
-                result = self.line_fits_stream.get_curb_height(
-                    self._ip, timeout_s=POLL_TIMEOUT_S, on_sample=self.raw_sample.emit
-                )
+                if settings is None:
+                    result = self.line_fits_stream.get_curb_height(
+                        self._ip,
+                        timeout_s=POLL_TIMEOUT_S,
+                        on_sample=self.raw_sample.emit,
+                    )
+                else:
+                    samples = self.line_fits_stream.collect_max_heights(
+                        self._ip,
+                        settings.num_samples,
+                        timeout_s=settings.timeout_s,
+                        on_sample=self.raw_sample.emit,
+                    )
+                    result = measure(samples, settings)
             except Exception as e:
                 result = e
             if not self._stop.is_set():

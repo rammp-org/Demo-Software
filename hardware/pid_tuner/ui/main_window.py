@@ -707,6 +707,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, a0):
         self._save_settings()
         self._luci_curb_monitor.stop()
+        self._curb_climb_tab.shutdown()
         self._drive_wheel_display.shutdown()
         self._serial_handler.disconnect_port()
         if a0 is not None:

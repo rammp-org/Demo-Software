@@ -46,6 +46,7 @@ from pid_tuner.ui.luci_curb_height_display import (
 from pid_tuner.ui.encoder_overview import EncoderOverview
 from pid_tuner.ui.drive_wheel_display import DriveWheelDisplay
 from pid_tuner.ui.sequence_editor import SequenceEditor
+from pid_tuner.ui.curb_climb_tab import CurbClimbTab
 from pid_tuner.ui.theme import get_application_stylesheet, THEME
 from pid_tuner.ui.scaling import SIZES, scaled
 
@@ -242,6 +243,16 @@ class MainWindow(QMainWindow):
 
         self._config_viewer = ConfigViewerWidget(self._data_store, self._serial_handler)
         self._right_tabs.addTab(self._config_viewer, "Config")
+
+        self._curb_climb_tab = CurbClimbTab(
+            self._data_store,
+            self._serial_handler,
+            self._luci_client,
+            self._curb_indicator,
+            self._sequence_editor,
+            curb_approach_control=self._curb_approach,
+        )
+        self._right_tabs.addTab(self._curb_climb_tab, "Curb Climb")
 
         self._right_tabs.setMinimumWidth(SIZES["control_panel_min_width"])
         self._right_tabs.setSizePolicy(

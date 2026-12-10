@@ -274,11 +274,15 @@ class DriveWheelDisplay(QWidget):
         return
 
     def _dpad_press(self, fb: int, lr: int):
+        if self._luci.user_input_blocked:
+            return  # a sequence is driving (curb climb)
         self._manual_override = True
         self._luci.set_carriage_return_direction(0)
         self._luci.set_drive(fb, lr)
 
     def _dpad_release(self):
+        if self._luci.user_input_blocked:
+            return
         self._manual_override = False
         self._luci.stop()
 
@@ -299,9 +303,9 @@ class DriveWheelDisplay(QWidget):
                 lr = int(lr_pwm * 100.0)
                 fb = max(-100, min(100, fb))
                 lr = max(-100, min(100, lr))
-                self._luci.set_drive(fb, lr)
+                self._luci.set_sequence_drive(fb, lr)
             else:
-                self._luci.set_drive(0, 0)
+                self._luci.set_sequence_drive(0, 0)
 
     def shutdown(self):
         if self._luci.is_connected:

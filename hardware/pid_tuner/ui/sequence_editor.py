@@ -97,6 +97,10 @@ CALIBRATION_POSE_LABEL = "Calibration position"
 CURB_FC_TICK = 90.0
 CURB_FC_LABEL = f"FC to {CURB_FC_TICK:g}"
 CURB_TRAVERSE_STEP_TIMEOUT_MS = 20000
+# run_keyframes(): whole auto-run sequence; each keyframe can take its
+# duration plus the firmware's 5 s settle timeout
+SEQUENCE_RUN_TIMEOUT_MS = 120000
+ROBOT_STATE_ESTOP = 3
 
 
 def _absolute_keyframe(label: str, targets: list) -> Keyframe:
@@ -129,6 +133,11 @@ class SequenceEditor(QWidget):
     sequence_mode_requested = pyqtSignal(bool)
     # Curb traverse: get_curb_height() result from the measuring thread
     _curb_height_measured = pyqtSignal(object)
+    # (success, message): curb traverse setup ended; message is the height
+    # on success, the reason otherwise
+    curb_traverse_finished = pyqtSignal(bool, str)
+    # (success, message): a run_keyframes() sequence ended
+    run_finished = pyqtSignal(bool, str)
 
     def __init__(
         self,
@@ -172,6 +181,19 @@ class SequenceEditor(QWidget):
             )
         )
         self._curb_height_measured.connect(self._on_traverse_height_measured)
+
+        # run_keyframes(): label of the running sequence, None when idle
+        self._run_label: Optional[str] = None
+        self._run_started: bool = False
+        self._auto_run_after_upload: bool = False
+        self._run_timer = QTimer(self)
+        self._run_timer.setSingleShot(True)
+        self._run_timer.timeout.connect(
+            lambda: self._finish_run(
+                False,
+                f"sequence did not finish within {SEQUENCE_RUN_TIMEOUT_MS // 1000} s",
+            )
+        )
 
         self._setup_ui()
         self._wire_signals()
@@ -601,6 +623,7 @@ class SequenceEditor(QWidget):
     def _wire_signals(self):
         self._serial_handler.seq_ack_received.connect(self._on_seq_ack)
         self._serial_handler.seq_status_received.connect(self._on_seq_status)
+        self._data_store.state_changed.connect(self._on_robot_state_changed)
         self._data_store.fc_motor_backend_changed.connect(
             self._update_fc_motor_table_headers
         )
@@ -1005,6 +1028,7 @@ class SequenceEditor(QWidget):
         self._serial_handler.enter_sequence_mode(True)
         self._uploaded = False
         self._start_after_upload = False
+        self._auto_run_after_upload = False
 
         # Build the upload queue and send all keyframes
         self._upload_pending = list(range(len(self._keyframes)))
@@ -1058,8 +1082,17 @@ class SequenceEditor(QWidget):
             f"ML {ml:.1f}, MR {mr:.1f}…"
         )
 
+    def is_busy(self) -> bool:
+        """Uploading, stepping, or running a curb traverse or sequence."""
+        return bool(
+            self._upload_pending
+            or self._robot_state != 0
+            or self._traverse_phase
+            or self._run_label
+        )
+
     def _busy(self, title: str) -> bool:
-        if self._upload_pending or self._robot_state != 0 or self._traverse_phase:
+        if self.is_busy():
             QMessageBox.information(
                 self, title, "Wait for the current upload or step to finish."
             )
@@ -1118,6 +1151,9 @@ class SequenceEditor(QWidget):
             sol.keyframe_targets(include_carriage=False),
         )
 
+    def confirm_replace_sequence(self, title: str) -> bool:
+        return self._confirm_replace_sequence(title)
+
     def _confirm_replace_sequence(self, title: str) -> bool:
         """Ask before replacing a sequence the curb-height tools did not make."""
         if all(_is_generated(kf) for kf in self._keyframes):
@@ -1142,6 +1178,12 @@ class SequenceEditor(QWidget):
     # ------------------------------------------------------------------ #
     #  Curb traverse setup                                                 #
     # ------------------------------------------------------------------ #
+
+    def start_curb_traverse(self) -> bool:
+        """Start the curb traverse setup; False if it did not start."""
+        if self._traverse_phase is None:
+            self._on_curb_traverse()
+        return self._traverse_phase is not None
 
     def _on_curb_traverse(self):
         """Calibration position, measure curb, FC to 90, then the curb pose."""
@@ -1204,6 +1246,7 @@ class SequenceEditor(QWidget):
                 f"Curb traverse setup done: {self._traverse_height_in:.2f} in curb",
                 color=THEME.green,
             )
+            self.curb_traverse_finished.emit(True, f"{self._traverse_height_in:.2f} in")
         self._update_button_states()
 
     def _measure_curb_height(self, ip: str):
@@ -1235,12 +1278,82 @@ class SequenceEditor(QWidget):
         self._start_after_upload = False
         self._set_status(f"Curb traverse aborted: {reason}", color=THEME.red)
         self._update_button_states()
+        self.curb_traverse_finished.emit(False, reason)
         QMessageBox.warning(self, "Curb Traverse", f"Curb traverse aborted:\n{reason}")
+
+    # ------------------------------------------------------------------ #
+    #  Whole-sequence runs (curb climb tab)                                #
+    # ------------------------------------------------------------------ #
+
+    def run_keyframes(self, keyframes: List[Keyframe], label: str):
+        """Show keyframes as the sequence, upload them and auto-run to the end.
+
+        run_finished is emitted when the last keyframe finishes, or when the
+        run is canceled, times out or hits an ESTOP.
+        """
+        self._keyframes = list(keyframes)
+        self._current_file = None
+        self._file_label.setText(f"{label} (running)")
+        self._populate_table()
+        self._on_send_to_robot()
+        self._start_after_upload = True
+        self._auto_run_after_upload = True
+        self._run_label = label
+        self._run_started = False
+        self._run_timer.start(SEQUENCE_RUN_TIMEOUT_MS)
+        self._update_button_states()
+
+    def _finish_run(self, success: bool, message: str):
+        if self._run_label is None:
+            return
+        label = self._run_label
+        self._run_label = None
+        self._run_timer.stop()
+        self._set_status(
+            f"{label}: {message}", color=THEME.green if success else THEME.red
+        )
+        self._update_button_states()
+        self.run_finished.emit(success, message)
+
+    @pyqtSlot(int)
+    def _on_robot_state_changed(self, state: int):
+        # On ESTOP stop tracking, but send nothing: the firmware accepts B1:0
+        # during ESTOP and it would clear the ESTOP.
+        if state != ROBOT_STATE_ESTOP:
+            return
+        self._start_after_upload = False
+        self._auto_run_after_upload = False
+        # The Teensy stops the sequence without a final idle status, so the
+        # mirrored step would otherwise look busy until Exit Sequence (B1:0)
+        self._upload_timer.stop()
+        self._upload_pending = []
+        self._uploaded = False
+        self._robot_step = -1
+        self._prev_robot_step = -1
+        self._robot_total = 0
+        self._robot_state = 0
+        self._highlight_active_step()
+        self._update_button_states()
+        if self._traverse_phase is not None:
+            self._traverse_phase = None
+            self._traverse_timer.stop()
+            self._set_status("Curb traverse stopped: ESTOP", color=THEME.red)
+            self._update_button_states()
+            self.curb_traverse_finished.emit(False, "ESTOP")
+        self._finish_run(False, "ESTOP")
+
+    def exit_sequence(self):
+        """Leave sequence mode (B1:0), as the Exit Sequence button does."""
+        self._on_exit_sequence()
 
     def _on_exit_sequence(self):
         canceled_traverse = self._traverse_phase is not None
         self._traverse_phase = None
         self._traverse_timer.stop()
+        self._auto_run_after_upload = False
+        if canceled_traverse:
+            self.curb_traverse_finished.emit(False, "canceled")
+        self._finish_run(False, "canceled")
         self._serial_handler.enter_sequence_mode(False)
         self._uploaded = False
         self._start_after_upload = False
@@ -1393,6 +1506,13 @@ class SequenceEditor(QWidget):
             self._uploaded = True
             if self._start_after_upload:
                 self._start_after_upload = False
+                if self._auto_run_after_upload:
+                    # entering sequence mode clears auto-run on the Teensy
+                    self._auto_run_after_upload = False
+                    self._serial_handler.seq_auto_run(True)
+                    self._chk_auto_run.blockSignals(True)
+                    self._chk_auto_run.setChecked(True)
+                    self._chk_auto_run.blockSignals(False)
                 self._serial_handler.seq_step_forward()
                 self._set_status(f"Moving to {self._keyframes[0].label} pose…")
             else:
@@ -1442,6 +1562,14 @@ class SequenceEditor(QWidget):
             elif self._traverse_step_started:
                 self._on_traverse_step_done()
 
+        # With auto-run the Teensy goes straight from one keyframe to the
+        # next, so the first idle status after running is the end
+        if self._run_label is not None:
+            if state != 0:
+                self._run_started = True
+            elif self._run_started:
+                self._finish_run(True, f"done ({total_steps} keyframes)")
+
     def _push_seq_targets(self):
         targets = {}
         step = self._robot_step
@@ -1462,6 +1590,7 @@ class SequenceEditor(QWidget):
             self._start_after_upload = False
             self._update_button_states()
             self._abort_traverse("no upload ACK from the robot")
+            self._finish_run(False, "no upload ACK from the robot")
 
     # ------------------------------------------------------------------ #
     #  Button state management                                             #
@@ -1480,7 +1609,12 @@ class SequenceEditor(QWidget):
         self._btn_insert.setEnabled(has_kf and self._table.currentRow() >= 0)
         self._btn_capture.setEnabled(has_kf)
         traversing = self._traverse_phase is not None
-        idle = not uploading and self._robot_state == 0 and not traversing
+        idle = (
+            not uploading
+            and self._robot_state == 0
+            and not traversing
+            and self._run_label is None
+        )
         self._btn_curb_height.setEnabled(idle)
         self._btn_curb_traverse.setText(
             "Cancel Curb Traverse" if traversing else "Measure Curb && Go"

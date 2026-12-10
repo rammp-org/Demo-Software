@@ -281,16 +281,22 @@ class DriveWheelDisplay(QWidget):
         self._luci.set_drive(fb, lr)
 
     def _dpad_release(self):
-        if self._luci.user_input_blocked:
-            return
         self._manual_override = False
+        if self._luci.user_input_blocked:
+            # Clear only the D-pad; stop() would also zero the sequence drive
+            self._luci.set_drive(0, 0)
+            return
         self._luci.stop()
 
     def _update_display(self):
         self.left_arc.set_velocity(self.data_store.raw_ml_enc_vel)
         self.right_arc.set_velocity(self.data_store.raw_mr_enc_vel)
 
-        if self._luci.is_connected and not self._manual_override:
+        # While a sequence drives (curb climb) its commands always go through,
+        # even if the D-pad was still held when control was taken away
+        if self._luci.is_connected and (
+            self._luci.user_input_blocked or not self._manual_override
+        ):
             self._luci.set_carriage_return_direction(
                 int(self.data_store.carriage_return_direction)
             )

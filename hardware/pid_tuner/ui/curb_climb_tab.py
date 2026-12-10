@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QLabel,
     QPushButton,
-    QDoubleSpinBox,
+    QComboBox,
     QMessageBox,
 )
 from PyQt6.QtCore import QTimer, pyqtSlot
@@ -33,11 +33,7 @@ from ..ros_bridge.luci_client import LuciClient, CURB_APPROACH_MAX_FB
 from ..serial_driver.keyframe import Keyframe
 from ..serial_driver.serial_handler import SerialHandler
 from ..utils.driver_modules import DRIVER_PACKAGE_DIR
-from .curb_approach_button import (
-    CURB_APPROACH_HUB_VEL,
-    CURB_APPROACH_DEFAULT_STOP_DELAY_S,
-    CURB_APPROACH_MAX_STOP_DELAY_S,
-)
+from .curb_approach_button import CURB_APPROACH_HUB_VEL
 from .curb_detection_indicator import CurbDetectionIndicator
 from .sequence_editor import SequenceEditor, ROBOT_STATE_ESTOP
 from .theme import THEME
@@ -45,6 +41,8 @@ from .scaling import SIZES, scaled
 
 CLIMB_SEQUENCE_PATH = DRIVER_PACKAGE_DIR.parent / "config" / "updated_curb_climb.json"
 CLIMB_LABEL = "Curb climb"
+STOP_DELAY_OPTIONS_S = (0.5, 0.6, 0.7, 0.8)
+DEFAULT_STOP_DELAY_S = 0.6
 
 
 def _load_climb_keyframes() -> List[Keyframe]:
@@ -167,13 +165,13 @@ class CurbClimbTab(QWidget):
 
         climb_row = QHBoxLayout()
         climb_row.addWidget(QLabel("Stop delay:"))
-        self._delay_input = QDoubleSpinBox()
-        self._delay_input.setRange(0.0, CURB_APPROACH_MAX_STOP_DELAY_S)
-        self._delay_input.setDecimals(1)
-        self._delay_input.setSingleStep(0.1)
-        self._delay_input.setSuffix(" s")
-        self._delay_input.setValue(CURB_APPROACH_DEFAULT_STOP_DELAY_S)
-        self._delay_input.setFixedWidth(scaled(70))
+        self._delay_input = QComboBox()
+        for delay_s in STOP_DELAY_OPTIONS_S:
+            self._delay_input.addItem(f"{delay_s:.1f} s", delay_s)
+        self._delay_input.setCurrentIndex(
+            STOP_DELAY_OPTIONS_S.index(DEFAULT_STOP_DELAY_S)
+        )
+        self._delay_input.setFixedWidth(scaled(80))
         self._delay_input.setToolTip(
             "Seconds to keep driving after the curb is detected before the "
             "climb starts (the ROS node uses 0.5)"
@@ -302,10 +300,7 @@ class CurbClimbTab(QWidget):
         # dropping back during the delay does not cancel it.
         if not detected or self._phase != "approach":
             return
-        delay_ms = int(round(self._delay_input.value() * 1000))
-        if delay_ms <= 0:
-            self._begin_climb()
-            return
+        delay_ms = int(round(self._delay_input.currentData() * 1000))
         self._phase = "stopping"
         self._stop_timer.start(delay_ms)
         self._set_climb_status(
